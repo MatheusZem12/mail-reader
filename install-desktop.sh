@@ -36,9 +36,19 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 # Makes sure the dependencies exist (the standalone Electron binary must be there).
+# The Electron package fetches its binary on first use, not during the install —
+# and the launcher calls that binary directly, so it is fetched here.
 if [[ ! -x "$ELECTRON" ]]; then
-  echo "Dependencies not found — running 'npm install' in source/..."
-  ( cd "$SRC" && npm install )
+  echo "Electron not found — installing the dependencies in source/..."
+  (
+    cd "$SRC"
+    [[ -d node_modules/electron ]] || npm ci
+    node node_modules/electron/install.js
+  )
+fi
+if [[ ! -x "$ELECTRON" ]]; then
+  echo "Could not install Electron ($ELECTRON is missing)." >&2
+  exit 1
 fi
 
 # Renders the icon in several sizes + a vector version.

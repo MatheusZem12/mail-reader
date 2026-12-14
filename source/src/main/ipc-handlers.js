@@ -1,14 +1,13 @@
-const { app, ipcMain, shell } = require('electron');
+// Everything the renderer can ask of the main process. The renderer is the
+// only caller, but it also displays e-mail from strangers, so nothing here
+// trusts its arguments: each request must come from the app's own page, and
+// each handler checks what it was given.
+
+const { app, ipcMain, shell, dialog, Notification } = require('electron');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const googleAuth = require('./auth/google-auth');
-const microsoftAuth = require('./auth/microsoft-auth');
-const accountStore = require('./storage/account-store');
-const oauthConfig = require('./auth/oauth-config');
-const envStore = require('./storage/env-store');
-const appSettings = require('./storage/app-settings');
-const automationStore = require('./storage/automation-store');
-const emailService = require('./email-service');
+const { pathToFileURL } = require('url');
 
 // Bump when TERMS-OF-USE.md changes: it forces a new acceptance.
 const TERMS_VERSION = 2;
@@ -21,24 +20,58 @@ function clampZoom(value) {
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, value));
 }
 
-function registerIpcHandlers() {
-  ipcMain.handle('get-body-zoom', () => {
-    const settings = appSettings.getSettings();
-    return clampZoom(settings.bodyZoom ?? ZOOM_DEFAULT);
-  });
+function publicAccount(account) {
+  return { id: account.id, email: account.email, provider: account.provider, name: account.name };
+}
 
-  ipcMain.handle('set-body-zoom', (_event, value) => {
-    const zoom = clampZoom(Number(value) || ZOOM_DEFAULT);
-    appSettings.saveSettings({ bodyZoom: zoom });
-    return zoom;
-  });
-  ipcMain.handle('get-terms', () => {
+function registerIpcHandlers({
+  getWindow,
+  indexFile,
+  termsFile,
+  iconFile,
+  accountStore,
+  appSettings,
+  automationStore,
+  envStore,
+  oauthConfig,
+  secretBox,
+  emailService,
+  googleAuth,
+  microsoftAuth,
+  attachmentVault,
+}) {
+  const appPageUrl = pathToFileURL(indexFile).href;
+
+  // Only the app's own page, in the top frame of the app's own window, may
+  // call in. An e-mail body lives in a sandboxed iframe with no access to the
+  // bridge; this is the second lock on the same door.
+  function fromApp(event) {
+    const frame = event.senderFrame;
+    return Boolean(frame) && frame === event.sender.mainFrame && frame.url.split(/[?#]/)[0] === appPageUrl;
+  }
+
+  function handle(channel, fn) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      if (!fromApp(event)) throw new Error('Request refused.');
+      try {
+        return await fn(...args);
+      } catch (err) {
+        // Electron prefixes whatever is thrown with its own text; a plain
+        // Error with just the message keeps what reaches the screen readable.
+        throw new Error(err?.message || 'Unexpected error');
+      }
+    });
+  }
+
+  const openExternal = (url) => shell.openExternal(url);
+
+  // ---------------- Terms, setup and preferences ----------------
+
+  handle('get-terms', () => {
     const settings = appSettings.getSettings();
     let text = 'Terms of Use not found (TERMS-OF-USE.md).';
     try {
-      // TERMS-OF-USE.md lives at the project root; app.getAppPath() points to
-      // source/ (where package.json is), one level below the root.
-      text = fs.readFileSync(path.join(app.getAppPath(), '..', 'TERMS-OF-USE.md'), 'utf-8');
+      text = fs.readFileSync(termsFile, 'utf-8');
     } catch {}
     return {
       accepted: (settings.termsAcceptedVersion || 0) >= TERMS_VERSION,
@@ -47,128 +80,165 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle('accept-terms', () => {
+  handle('accept-terms', () => {
     appSettings.saveSettings({
       termsAcceptedVersion: TERMS_VERSION,
       termsAcceptedAt: new Date().toISOString(),
     });
   });
 
-  ipcMain.handle('decline-terms', () => {
-    // Declined the terms: the app can't be used.
-    app.quit();
-  });
+  // Declined the terms: the app can't be used.
+  handle('decline-terms', () => app.quit());
 
-  ipcMain.handle('get-oauth-status', () => {
+  handle('get-oauth-status', () => oauthConfig.getStatus());
+  handle('get-oauth-config', () => envStore.getConfig());
+  handle('save-oauth-config', (config) => {
+    envStore.saveConfig(config && typeof config === 'object' ? config : {});
     return oauthConfig.getStatus();
   });
 
-  ipcMain.handle('get-oauth-config', () => {
-    return envStore.getConfig();
+  handle('get-preferences', () => appSettings.getPreferences());
+  handle('save-preferences', (patch) => appSettings.savePreferences(patch && typeof patch === 'object' ? patch : {}));
+
+  handle('get-body-zoom', () => clampZoom(appSettings.getSettings().bodyZoom ?? ZOOM_DEFAULT));
+  handle('set-body-zoom', (value) => {
+    const zoom = clampZoom(Number(value) || ZOOM_DEFAULT);
+    appSettings.saveSettings({ bodyZoom: zoom });
+    return zoom;
   });
 
-  ipcMain.handle('save-oauth-config', (_event, config) => {
-    envStore.saveConfig(config || {});
-    return oauthConfig.getStatus();
+  handle('get-app-info', () => ({
+    version: app.getVersion(),
+    // 'os' | 'weak' | 'none' — how well tokens and the cache are protected.
+    protection: secretBox.protection(),
+  }));
+
+  // Only http(s) links leave the app — never file:, javascript: and the like.
+  handle('open-external', (url) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) return openExternal(url);
+    return undefined;
   });
 
-  ipcMain.handle('open-external', (_event, url) => {
-    // Only opens http(s) links — avoids opening arbitrary schemes (file:, etc).
-    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
-      return shell.openExternal(url);
-    }
+  // ---------------- Accounts ----------------
+
+  handle('get-accounts', () => accountStore.getAccounts());
+  handle('remove-account', (id) => emailService.removeAccount(String(id)));
+
+  async function connect(auth) {
+    const account = await auth.startAuthFlow({ openExternal });
+    accountStore.addAccount(account);
+    emailService.accountAdded();
+    getWindow()?.show();
+    getWindow()?.focus();
+    return { success: true, account: publicAccount(account) };
+  }
+  handle('auth-google', () => connect(googleAuth));
+  handle('auth-microsoft', () => connect(microsoftAuth));
+
+  // ---------------- Mail ----------------
+
+  handle('list-emails', (options) => emailService.listEmails(options || {}));
+  handle('get-email', (emailId, options) => emailService.getEmail(String(emailId), options || {}));
+  handle('email-action', async (emailId, action, view) => {
+    await emailService.applyAction(String(emailId), String(action), view || {});
+    return { success: true };
+  });
+  handle('empty-folder', async (folder) => {
+    await emailService.emptyFolder(String(folder));
+    return { success: true };
+  });
+  handle('get-unread-counts', () => emailService.getUnreadCounts());
+  handle('list-domains', (options) => emailService.listDomains(options || {}));
+  handle('get-inline-images', (emailId, messageId) => emailService.getInlineImages(String(emailId), messageId));
+
+  handle('send-email', async (message) => {
+    await emailService.sendEmail(message && typeof message === 'object' ? message : {});
+    return { success: true };
   });
 
-  ipcMain.handle('get-accounts', () => {
-    return accountStore.getAccounts();
+  // ---------------- Attachments ----------------
+
+  // The renderer never names a file on disk. It gets opaque tokens for what
+  // the user picked in the native dialog and sends those back when sending.
+  handle('pick-attachments', async () => {
+    const result = await dialog.showOpenDialog(getWindow(), {
+      title: 'Attach files',
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (result.canceled) return [];
+    return result.filePaths.map((filePath) => attachmentVault.add(filePath)).filter(Boolean);
   });
 
-  ipcMain.handle('remove-account', (_event, id) => {
-    accountStore.removeAccount(id);
+  const savedFiles = new Set();
+
+  handle('save-attachment', async (emailId, messageId, attachmentId) => {
+    const attachment = await emailService.getAttachment(String(emailId), messageId, attachmentId);
+    // The name comes from the e-mail: only its last segment is kept.
+    const safeName = path.basename(String(attachment.name || 'attachment').replace(/[\\/\0]/g, '_')) || 'attachment';
+    const result = await dialog.showSaveDialog(getWindow(), {
+      title: 'Save attachment',
+      defaultPath: path.join(app.getPath('downloads'), safeName),
+    });
+    if (result.canceled || !result.filePath) return null;
+    await fs.promises.writeFile(result.filePath, attachment.content);
+    savedFiles.add(result.filePath);
+    return { path: result.filePath, name: path.basename(result.filePath) };
   });
 
-  ipcMain.handle('auth-google', async () => {
-    try {
-      const account = await googleAuth.startAuthFlow();
-      accountStore.addAccount(account);
-      return { success: true, account: { id: account.id, email: account.email, provider: account.provider, name: account.name } };
-    } catch (err) {
-      throw new Error(err.message || 'Error signing in with Google');
-    }
+  // Reveals a file in the file manager — only one saved through the handler above.
+  handle('show-saved-file', (filePath) => {
+    if (savedFiles.has(filePath)) shell.showItemInFolder(filePath);
   });
 
-  ipcMain.handle('auth-microsoft', async () => {
-    try {
-      const account = await microsoftAuth.startAuthFlow();
-      accountStore.addAccount(account);
-      return { success: true, account: { id: account.id, email: account.email, provider: account.provider, name: account.name } };
-    } catch (err) {
-      throw new Error(err.message || 'Error signing in with Microsoft');
-    }
-  });
+  // ---------------- Automations ----------------
 
-  ipcMain.handle('list-emails', async (_event, options) => {
-    try {
-      return await emailService.listEmails(options);
-    } catch (err) {
-      throw new Error(err.message || 'Error listing e-mails');
-    }
-  });
+  handle('get-automation-rules', () => automationStore.getRules());
+  handle('save-automation-rule', (rule) => automationStore.saveRule(rule));
+  handle('delete-automation-rule', (id) => automationStore.deleteRule(String(id)));
 
-  ipcMain.handle('list-domains', async (_event, options) => {
-    try {
-      return await emailService.listDomains(options);
-    } catch (err) {
-      throw new Error(err.message || 'Error listing domains');
-    }
-  });
+  // ---------------- Notifications ----------------
 
-  ipcMain.handle('get-email', async (_event, emailId) => {
-    try {
-      return await emailService.getEmail(emailId);
-    } catch (err) {
-      throw new Error(err.message || 'Error loading the e-mail');
-    }
-  });
-
-  ipcMain.handle('delete-email', async (_event, emailId, options) => {
-    try {
-      await emailService.deleteEmail(emailId, options);
-      return { success: true };
-    } catch (err) {
-      throw new Error(err.message || 'Error deleting the e-mail');
-    }
-  });
-
-  ipcMain.handle('restore-email', async (_event, emailId, options) => {
-    try {
-      await emailService.restoreEmail(emailId, options);
-      return { success: true };
-    } catch (err) {
-      throw new Error(err.message || 'Error restoring the e-mail');
-    }
-  });
-
-  ipcMain.handle('empty-trash', async () => {
-    try {
-      await emailService.emptyTrash();
-      return { success: true };
-    } catch (err) {
-      throw new Error(err.message || 'Error emptying the trash');
-    }
-  });
-
-  ipcMain.handle('get-automation-rules', () => {
-    return automationStore.getRules();
-  });
-
-  ipcMain.handle('save-automation-rule', (_event, rule) => {
-    return automationStore.saveRule(rule || {});
-  });
-
-  ipcMain.handle('delete-automation-rule', (_event, id) => {
-    return automationStore.deleteRule(id);
+  handle('notify-new-mail', ({ title, body } = {}) => {
+    if (!appSettings.getPreferences().notifications || !Notification.isSupported()) return;
+    const win = getWindow();
+    // No point announcing mail the user is looking at.
+    if (win?.isFocused()) return;
+    const notification = new Notification({
+      title: String(title || 'New e-mail').slice(0, 120),
+      body: String(body || '').slice(0, 300),
+      icon: iconFile,
+    });
+    notification.on('click', () => {
+      const target = getWindow();
+      if (!target) return;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+    });
+    notification.show();
   });
 }
 
-module.exports = { registerIpcHandlers };
+// Remembers which files the user chose to attach, by token.
+function createAttachmentVault() {
+  const files = new Map();
+  return {
+    add(filePath) {
+      let stat;
+      try {
+        stat = fs.statSync(filePath);
+      } catch {
+        return null;
+      }
+      if (!stat.isFile()) return null;
+      const token = crypto.randomUUID();
+      files.set(token, { path: filePath, name: path.basename(filePath), size: stat.size });
+      return { token, name: path.basename(filePath), size: stat.size };
+    },
+    resolve(tokens) {
+      return (Array.isArray(tokens) ? tokens : []).map((token) => files.get(token)).filter(Boolean);
+    },
+  };
+}
+
+module.exports = { registerIpcHandlers, createAttachmentVault };

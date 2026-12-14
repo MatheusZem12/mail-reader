@@ -1,163 +1,231 @@
-const { app, safeStorage } = require('electron');
+// A local, encrypted cache of what was already fetched, so reopening the app
+// or switching folders doesn't hit the network again.
+//
+//   folders  { inbox: { syncedAt, emails, hasMore, total }, ... }  list rows
+//   bodies   { emailId: { savedAt, detail } }                     open conversations
+//   domains  { list, scanned, hasMore, cursors, syncedAt }        the Domains scan
+//
+// The whole cache lives in memory once loaded and is written back a moment
+// after it changes (and when the app quits). It used to be decrypted, parsed,
+// re-serialized and re-encrypted on every single read and write.
+
 const fs = require('fs');
-const path = require('path');
+const { writeFileAtomic } = require('./files');
 
-// A local e-mail cache to avoid repeated API requests.
-// Estrutura: { folders: { inbox: { syncedAt, emails }, trash: {...} }, bodies: { id: detail } }
-// Everything encrypted with safeStorage (the same pattern as account-store).
-const CACHE_FILE = 'email-cache.bin';
+// Bumped whenever the shape of what is stored changes; an older cache is just
+// dropped and fetched again.
+// v5: rows carry isStarred/hasAttachments/to, attachments became objects, the
+// Domains scan moved out of `folders` and is grouped by registrable domain.
+const SCHEMA_VERSION = 5;
 
-// v2: linhas por conversa/thread (Gmail Threads API, Outlook agrupado por
-// conversationId) instead of per individual message — the ids changed
-// format, so a cache from the previous version must be dropped.
-// v3: Gmail's total moved from labels.get().threadsTotal (inaccurate for
-// system labels) to threads.list's resultSizeEstimate — dropped so the old
-// (inflated) total doesn't show until the next automatic refresh.
-// v4: resultSizeEstimate is also just an ESTIMATE (it varies on every call,
-// even without mutations) — replaced by an exact count (it walks every page
-// of ids). Drops the old, unstable cached total.
-const SCHEMA_VERSION = 4;
+const FLUSH_DELAY_MS = 800;
+const MAX_BODIES = 150;
+// A conversation bigger than this is shown but not kept (it would bloat the
+// cache file for the sake of one newsletter with a huge body).
+const MAX_BODY_CHARS = 1500000;
 
-function getCachePath() {
-  return path.join(app.getPath('userData'), CACHE_FILE);
-}
+function createEmailCache({ filePath, secretBox }) {
+  let cache = null;
+  let dirty = false;
+  let flushTimer = null;
 
-function encrypt(text) {
-  if (!safeStorage.isEncryptionAvailable()) {
-    return Buffer.from(text).toString('base64');
+  function empty() {
+    return { schemaVersion: SCHEMA_VERSION, folders: {}, bodies: {}, domains: null };
   }
-  return safeStorage.encryptString(text).toString('base64');
-}
 
-function decrypt(encrypted) {
-  if (!safeStorage.isEncryptionAvailable()) {
-    return Buffer.from(encrypted, 'base64').toString('utf-8');
-  }
-  return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
-}
-
-function readCache() {
-  const filePath = getCachePath();
-  if (!fs.existsSync(filePath)) return null;
-  try {
-    const cache = JSON.parse(decrypt(fs.readFileSync(filePath, 'utf-8')));
-    // Old format (no folders, or from an earlier schema version): dropped, it will be resynced
-    if (!cache.folders) return null;
-    if (cache.schemaVersion !== SCHEMA_VERSION) return null;
+  function load() {
+    if (cache) return cache;
+    try {
+      const parsed = JSON.parse(secretBox.decrypt(fs.readFileSync(filePath, 'utf-8')));
+      cache = parsed && parsed.schemaVersion === SCHEMA_VERSION && parsed.folders ? parsed : empty();
+    } catch {
+      // Missing, corrupt or encrypted with a key that is gone: start clean.
+      cache = empty();
+    }
+    cache.bodies = cache.bodies || {};
     return cache;
-  } catch {
-    return null;
   }
-}
 
-function writeCache(cache) {
-  fs.writeFileSync(getCachePath(), encrypt(JSON.stringify(cache)));
-}
+  function flush() {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!dirty || !cache) return;
+    dirty = false;
+    try {
+      writeFileAtomic(filePath, secretBox.encrypt(JSON.stringify(cache)));
+    } catch (err) {
+      console.error('Could not write the e-mail cache:', err.message);
+    }
+  }
 
-function emptyCache() {
-  return { schemaVersion: SCHEMA_VERSION, folders: {}, bodies: {} };
-}
+  function touch() {
+    dirty = true;
+    if (!flushTimer) {
+      flushTimer = setTimeout(flush, FLUSH_DELAY_MS);
+      flushTimer.unref?.();
+    }
+  }
 
-function getList(folder) {
-  const entry = readCache()?.folders?.[folder];
-  if (!entry || !Array.isArray(entry.emails)) return null;
-  // A cache saved before hasMore/total existed: assumes there may be more and
-  // uses the loaded count as the total (better than showing nothing).
+  function sortRows(rows) {
+    return rows.sort((a, b) => new Date(b.date) - new Date(a.date));
+  }
+
+  function pruneBodies() {
+    const entries = Object.entries(cache.bodies);
+    if (entries.length <= MAX_BODIES) return;
+    entries.sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0));
+    cache.bodies = Object.fromEntries(entries.slice(0, MAX_BODIES));
+  }
+
   return {
-    emails: entry.emails,
-    syncedAt: entry.syncedAt || 0,
-    hasMore: entry.hasMore ?? true,
-    total: entry.total ?? entry.emails.length,
+    flush,
+
+    getList(folder) {
+      const entry = load().folders[folder];
+      if (!entry || !Array.isArray(entry.emails)) return null;
+      return {
+        emails: entry.emails,
+        syncedAt: entry.syncedAt || 0,
+        hasMore: entry.hasMore ?? true,
+        total: entry.total ?? null,
+      };
+    },
+
+    saveList(folder, emails, hasMore = true, total = null) {
+      load().folders[folder] = { syncedAt: Date.now(), emails, hasMore, total };
+      touch();
+    },
+
+    setTotal(folder, total) {
+      const entry = load().folders[folder];
+      if (!entry) return;
+      entry.total = total;
+      touch();
+    },
+
+    dropFolder(folder) {
+      if (!load().folders[folder]) return;
+      delete cache.folders[folder];
+      touch();
+    },
+
+    // After "empty trash"/"empty spam": the folder is known to be empty.
+    clearFolder(folder) {
+      const removed = (load().folders[folder]?.emails || []).map((e) => e.id);
+      cache.folders[folder] = { syncedAt: Date.now(), emails: [], hasMore: false, total: 0 };
+      for (const id of removed) delete cache.bodies[id];
+      touch();
+    },
+
+    getBody(emailId) {
+      return load().bodies[emailId]?.detail || null;
+    },
+
+    saveBody(emailId, detail) {
+      const size = (detail.messages || []).reduce(
+        (sum, m) => sum + (m.bodyHtml?.length || 0) + (m.body?.length || 0),
+        0
+      );
+      if (size > MAX_BODY_CHARS) return;
+      load().bodies[emailId] = { savedAt: Date.now(), detail };
+      pruneBodies();
+      touch();
+    },
+
+    dropBody(emailId) {
+      if (!load().bodies[emailId]) return;
+      delete cache.bodies[emailId];
+      touch();
+    },
+
+    // Moves rows between folder lists, so the next visit to either folder is
+    // right without a request. `fromFolders` limits where the rows are taken
+    // from (archiving leaves "starred" alone); by default they leave every
+    // list. A destination that was never loaded stays unloaded. Returns how
+    // many rows were found and taken out.
+    moveEmails(ids, toFolder, { fromFolders = null } = {}) {
+      const wanted = new Set(ids);
+      const moved = new Map();
+      for (const [name, entry] of Object.entries(load().folders)) {
+        if (name === toFolder || !Array.isArray(entry.emails)) continue;
+        if (fromFolders && !fromFolders.includes(name)) continue;
+        const before = entry.emails.length;
+        entry.emails = entry.emails.filter((row) => {
+          if (!wanted.has(row.id)) return true;
+          if (!moved.has(row.id)) moved.set(row.id, row);
+          return false;
+        });
+        const removed = before - entry.emails.length;
+        if (removed > 0 && entry.total != null) entry.total = Math.max(0, entry.total - removed);
+      }
+
+      const destination = toFolder ? cache.folders[toFolder] : null;
+      if (destination && Array.isArray(destination.emails) && moved.size > 0) {
+        const present = new Set(destination.emails.map((row) => row.id));
+        const incoming = [...moved.values()].filter((row) => !present.has(row.id));
+        destination.emails = sortRows([...incoming, ...destination.emails]);
+        if (destination.total != null) destination.total += incoming.length;
+      }
+      touch();
+      return moved.size;
+    },
+
+    removeEmails(ids) {
+      this.moveEmails(ids, null);
+      for (const id of ids) delete cache.bodies[id];
+      touch();
+    },
+
+    // Updates flags (isRead, isStarred) of rows wherever they are listed, and
+    // of the messages of an open conversation.
+    patchEmails(ids, patch) {
+      const wanted = new Set(ids);
+      for (const entry of Object.values(load().folders)) {
+        for (const row of entry.emails || []) {
+          if (wanted.has(row.id)) Object.assign(row, patch);
+        }
+      }
+      for (const id of ids) {
+        const detail = cache.bodies[id]?.detail;
+        if (!detail) continue;
+        if (patch.isRead !== undefined) {
+          for (const message of detail.messages || []) message.isRead = patch.isRead;
+        }
+        if (patch.isStarred !== undefined) detail.isStarred = patch.isStarred;
+      }
+      touch();
+    },
+
+    // Everything that belongs to an account that was just removed.
+    removeAccount(accountId) {
+      for (const entry of Object.values(load().folders)) {
+        if (!Array.isArray(entry.emails)) continue;
+        const before = entry.emails.length;
+        entry.emails = entry.emails.filter((row) => row.accountId !== accountId);
+        if (entry.total != null) entry.total = Math.max(0, entry.total - (before - entry.emails.length));
+      }
+      for (const [id, body] of Object.entries(cache.bodies)) {
+        if (body.detail?.accountId === accountId) delete cache.bodies[id];
+      }
+      // The scan mixes every account; without this one it has to start over.
+      cache.domains = null;
+      touch();
+    },
+
+    getDomains() {
+      return load().domains || null;
+    },
+
+    saveDomains(domains) {
+      load().domains = { ...domains, syncedAt: Date.now() };
+      touch();
+    },
+
+    clear() {
+      cache = empty();
+      touch();
+    },
   };
 }
 
-function saveList(folder, emails, hasMore = true, total = null) {
-  const cache = readCache() || emptyCache();
-  cache.folders[folder] = { syncedAt: Date.now(), emails, hasMore, total: total ?? emails.length };
-
-  // Prunes bodies of e-mails that aren't in any folder, so the file doesn't grow without limit.
-  const validIds = new Set(
-    Object.values(cache.folders).flatMap((entry) => (entry.emails || []).map((e) => e.id))
-  );
-  const bodies = {};
-  for (const [id, body] of Object.entries(cache.bodies || {})) {
-    if (validIds.has(id)) bodies[id] = body;
-  }
-  cache.bodies = bodies;
-
-  writeCache(cache);
-}
-
-function getBody(emailId) {
-  const cache = readCache();
-  return cache?.bodies?.[emailId] || null;
-}
-
-function saveBody(emailId, detail) {
-  const cache = readCache() || emptyCache();
-  cache.bodies = cache.bodies || {};
-  cache.bodies[emailId] = detail;
-  writeCache(cache);
-}
-
-// Moves the summaries between cache folders (e.g. delete = inbox → trash),
-// keeping tab switches instant without a new request.
-function moveEmails(ids, fromFolder, toFolder) {
-  const cache = readCache();
-  if (!cache) return;
-  const toMove = new Set(ids);
-
-  const from = cache.folders[fromFolder];
-  const moved = [];
-  if (from && Array.isArray(from.emails)) {
-    from.emails = from.emails.filter((e) => {
-      if (toMove.has(e.id)) {
-        moved.push(e);
-        return false;
-      }
-      return true;
-    });
-  }
-
-  const to = cache.folders[toFolder];
-  if (to && Array.isArray(to.emails) && moved.length > 0) {
-    to.emails = [...moved, ...to.emails].sort((a, b) => new Date(b.date) - new Date(a.date));
-  }
-
-  writeCache(cache);
-}
-
-function removeEmails(ids) {
-  const cache = readCache();
-  if (!cache) return;
-  const toRemove = new Set(ids);
-  for (const entry of Object.values(cache.folders)) {
-    if (Array.isArray(entry.emails)) {
-      entry.emails = entry.emails.filter((e) => !toRemove.has(e.id));
-    }
-  }
-  cache.bodies = cache.bodies || {};
-  for (const id of toRemove) delete cache.bodies[id];
-  writeCache(cache);
-}
-
-// Empties a whole folder of the local cache (used after "empty trash").
-function clearFolder(folder) {
-  const cache = readCache();
-  if (!cache) return;
-  const removedIds = (cache.folders[folder]?.emails || []).map((e) => e.id);
-  cache.folders[folder] = { syncedAt: Date.now(), emails: [], hasMore: false, total: 0 };
-  cache.bodies = cache.bodies || {};
-  for (const id of removedIds) delete cache.bodies[id];
-  writeCache(cache);
-}
-
-module.exports = {
-  getList,
-  saveList,
-  getBody,
-  saveBody,
-  moveEmails,
-  removeEmails,
-  clearFolder,
-};
+module.exports = { createEmailCache, SCHEMA_VERSION };

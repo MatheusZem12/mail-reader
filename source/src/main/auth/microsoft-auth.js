@@ -1,134 +1,119 @@
-const { PublicClientApplication } = require('@azure/msal-node');
-const http = require('http');
-const crypto = require('crypto');
-const { shell } = require('electron');
-const { URL } = require('url');
-const oauthConfig = require('./oauth-config');
+// Microsoft sign-in: the OAuth 2.0 authorization-code flow for a public client
+// (no secret), with PKCE and a loopback redirect, against the Microsoft
+// identity platform — no SDK.
+//
+// The refresh token is stored (encrypted) like Google's. Earlier versions kept
+// the session only in an in-memory library cache, so an Outlook account stopped
+// working an hour after every restart; accounts saved back then have no refresh
+// token and are asked to reconnect once.
 
+const oauthConfig = require('./oauth-config');
+const { startRedirectListener, createPkce, createState } = require('./loopback');
+const { request, formBody, queryString } = require('../util/http');
+
+const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
+const PROFILE_URL = 'https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName';
+
+const SCOPE = 'offline_access User.Read Mail.ReadWrite Mail.Send';
 const REDIRECT_PORT = 42814;
 const REDIRECT_URI = `http://localhost:${REDIRECT_PORT}/oauth2callback`;
-const SCOPES = ['Mail.ReadWrite', 'User.Read', 'offline_access'];
 
-function getClient() {
+function getClientId() {
   const clientId = oauthConfig.getClientId('microsoft');
   if (!clientId) {
-    throw new Error(
-      'Microsoft OAuth is not configured. Set MAIL_READER_MICROSOFT_CLIENT_ID in the .env file (see the README).'
-    );
+    throw new Error('Microsoft OAuth is not configured. Open "Set up OAuth" and paste your Application (client) ID.');
   }
-  return new PublicClientApplication({
-    auth: {
-      clientId,
-      authority: 'https://login.microsoftonline.com/common',
-    },
+  return clientId;
+}
+
+function tokenRequest(params) {
+  return request(`${AUTHORITY}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: formBody(params),
+    idempotent: true,
   });
 }
 
-function startCallbackServer() {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      const url = new URL(req.url, `http://localhost:${REDIRECT_PORT}`);
-      const code = url.searchParams.get('code');
-      const error = url.searchParams.get('error');
-
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      if (code) {
-        res.end('<h1>Authorization complete!</h1><p>You can close this window.</p>');
-        server.close(() => resolve(code));
-      } else {
-        res.end(`<h1>Authorization error</h1><p>${error || 'Unknown'}</p>`);
-        server.close(() => reject(new Error(error || 'Authorization denied')));
-      }
-    });
-
-    server.listen(REDIRECT_PORT, () => {
-      console.log('Waiting for the Microsoft callback on port', REDIRECT_PORT);
-    });
-
-    server.on('error', reject);
-  });
+function expiresAtFrom(expiresIn) {
+  return Date.now() + (Number(expiresIn) || 3600) * 1000;
 }
 
-async function startAuthFlow() {
-  const clientApp = getClient();
-  const { verifier, challenge } = generatePkce();
+async function startAuthFlow({ openExternal }) {
+  const clientId = getClientId();
+  const { verifier, challenge } = createPkce();
+  const state = createState();
 
-  const authCodeUrl = await clientApp.getAuthCodeUrl({
-    scopes: SCOPES,
-    redirectUri: REDIRECT_URI,
-    codeChallenge: challenge,
-    codeChallengeMethod: 'S256',
-    prompt: 'consent',
+  const listener = await startRedirectListener({ port: REDIRECT_PORT, state });
+
+  const authUrl = `${AUTHORITY}/authorize` + queryString({
+    client_id: clientId,
+    response_type: 'code',
+    redirect_uri: REDIRECT_URI,
+    response_mode: 'query',
+    scope: SCOPE,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    prompt: 'select_account',
   });
 
-  const codePromise = startCallbackServer();
-  shell.openExternal(authCodeUrl);
+  try {
+    await openExternal(authUrl);
+  } catch (err) {
+    listener.cancel(new Error('Could not open the browser for the sign-in.'));
+  }
 
-  const { code } = await codePromise;
-
-  const tokenResponse = await clientApp.acquireTokenByCode({
+  const code = await listener.result;
+  const tokens = await tokenRequest({
+    grant_type: 'authorization_code',
+    client_id: clientId,
     code,
-    scopes: SCOPES,
-    redirectUri: REDIRECT_URI,
-    codeVerifier: verifier,
+    redirect_uri: REDIRECT_URI,
+    code_verifier: verifier,
+    scope: SCOPE,
   });
 
-  return {
-    id: `microsoft-${tokenResponse.account.homeAccountId}`,
-    provider: 'microsoft',
-    email: tokenResponse.account.username,
-    name: tokenResponse.account.name || tokenResponse.account.username,
-    accessToken: tokenResponse.accessToken,
-    refreshToken: undefined,
-    expiresAt: tokenResponse.expiresOn.getTime(),
-    msalAccount: tokenResponse.account,
-  };
-}
-
-async function refreshAccessToken(account) {
-  const clientApp = getClient();
-  const result = await clientApp.acquireTokenSilent({
-    account,
-    scopes: SCOPES,
-  });
-
-  return {
-    accessToken: result.accessToken,
-    expiresAt: result.expiresOn.getTime(),
-    account: result.account,
-  };
-}
-
-function generatePkce() {
-  const verifier = crypto.randomBytes(32).toString('base64url');
-  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-  return { verifier, challenge };
-}
-
-async function graphRequest(pathOrUrl, accessToken, options = {}) {
-  // Later pages come as a full URL in @odata.nextLink; the first
-  // call uses a relative path.
-  const url = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `https://graph.microsoft.com/v1.0${pathOrUrl}`;
-  // Merges headers instead of letting options.headers replace the whole object
-  // (otherwise an Authorization sent by mistake in options would wipe the token).
-  const { headers: extraHeaders, ...restOptions } = options;
-  const response = await fetch(url, {
-    ...restOptions,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...extraHeaders,
-    },
-  });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Graph API error ${response.status}: ${text}`);
+  if (!tokens?.access_token) throw new Error('Microsoft returned no access token.');
+  if (!tokens.refresh_token) {
+    throw new Error('Microsoft returned no refresh token. Check that the app registration allows "offline_access".');
   }
-  return response.json();
+
+  const profile = await request(PROFILE_URL, {
+    headers: { Authorization: `Bearer ${tokens.access_token}` },
+  });
+  const email = String(profile?.mail || profile?.userPrincipalName || '').toLowerCase();
+  if (!profile?.id || !email) throw new Error('Could not read the address of this Outlook account.');
+
+  return {
+    id: `microsoft-${profile.id}`,
+    provider: 'microsoft',
+    email,
+    name: profile.displayName || email,
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+    expiresAt: expiresAtFrom(tokens.expires_in),
+  };
 }
 
-module.exports = {
-  startAuthFlow,
-  refreshAccessToken,
-  graphRequest,
-};
+// Microsoft rotates the refresh token on every use: the one that comes back
+// replaces the stored one.
+async function refreshAccessToken(account) {
+  if (!account.refreshToken) {
+    throw new Error('Outlook session expired, reconnect the account');
+  }
+  const tokens = await tokenRequest({
+    grant_type: 'refresh_token',
+    client_id: getClientId(),
+    refresh_token: account.refreshToken,
+    scope: SCOPE,
+  });
+  if (!tokens?.access_token) throw new Error('Microsoft returned no access token.');
+  return {
+    accessToken: tokens.access_token,
+    expiresAt: expiresAtFrom(tokens.expires_in),
+    refreshToken: tokens.refresh_token || undefined,
+  };
+}
+
+module.exports = { startAuthFlow, refreshAccessToken, REDIRECT_URI, SCOPE };

@@ -647,7 +647,7 @@ body {
 }
 
 .list-pane {
-  flex: 0 0 38%; /* ajustado ao arrastar o divisor, entre 35% e 65% */
+  flex: 0 0 38%; /* changed by dragging the divider, between 35% and 65% */
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1769,4 +1769,631 @@ kbd {
   background: rgba(255, 255, 255, 0.06);
   color: var(--text);
   border-color: rgba(255, 255, 255, 0.18);
+}
+
+/* ==========================================================================
+   2.0 — writing, attachments, stars, unread counters, privacy, toasts
+   ========================================================================== */
+
+/* `hidden` must win over the many rules here that set `display`. */
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* ---------- Side nav ---------- */
+
+.compose-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 10px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, var(--primary), var(--primary-2, #8b5cf6));
+  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.3);
+  white-space: nowrap;
+  transition: filter 0.15s, transform 0.1s;
+}
+
+.compose-btn:hover {
+  filter: brightness(1.12);
+}
+
+.compose-btn:active {
+  transform: translateY(1px);
+}
+
+.folder-nav-separator {
+  height: 1px;
+  margin: 8px 6px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.folder-nav-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+  background: var(--primary-soft);
+}
+
+@media (max-width: 900px) {
+  .compose-btn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+
+  .folder-nav-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    padding: 0 4px;
+    font-size: 9px;
+    background: var(--primary);
+  }
+}
+
+/* ---------- List rows ---------- */
+
+/* Rows outside the viewport skip layout and paint: a list of thousands of
+   conversations scrolls like one of fifty. */
+.email-row,
+.domain-row,
+.automation-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+
+.row-star {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 2px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--text-muted);
+  opacity: 0.45;
+  transition: color 0.13s, opacity 0.13s;
+}
+
+.email-row:hover .row-star,
+.row-star.on {
+  opacity: 1;
+}
+
+.row-star:hover {
+  color: var(--warning);
+}
+
+.row-star.on,
+.icon-btn.star-on {
+  color: var(--warning);
+}
+
+.row-star.on svg,
+.icon-btn.star-on svg {
+  fill: currentColor;
+}
+
+.email-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.email-row-clip {
+  display: flex;
+  color: var(--text-muted);
+}
+
+.email-row-snippet {
+  color: var(--text-muted);
+}
+
+.empty-state-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.sync-errors {
+  cursor: pointer;
+}
+
+/* ---------- Filters ---------- */
+
+.filter-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.filter-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.filter-option input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
+.filter-option select,
+.compose-field select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+}
+
+/* ---------- Reading pane ---------- */
+
+.reading-actions {
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.reading-actions-separator {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--border-strong);
+}
+
+.unsubscribe-btn {
+  margin-top: 6px;
+  padding: 0;
+  font-size: 12px;
+}
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 0;
+  background: none;
+  border: none;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 6px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+
+button.attachment-chip {
+  cursor: pointer;
+  transition: background 0.13s, border-color 0.13s;
+}
+
+button.attachment-chip:hover {
+  background: var(--primary-soft);
+  border-color: var(--border-focus);
+}
+
+button.attachment-chip:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.attachment-chip.off {
+  opacity: 0.5;
+}
+
+.attachment-chip input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
+.attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.attachment-size {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.attachment-remove {
+  padding: 0 2px;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--text-muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.attachment-remove:hover {
+  color: var(--error);
+}
+
+.images-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: rgba(251, 191, 36, 0.06);
+  border: 1px solid rgba(251, 191, 36, 0.2);
+  border-radius: 8px;
+}
+
+.images-banner svg {
+  flex-shrink: 0;
+  color: var(--warning);
+}
+
+.images-banner .btn-link {
+  padding: 0;
+}
+
+/* Where a link leads, shown before it is clicked (as a browser does). */
+.link-preview {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  z-index: 500;
+  max-width: 70vw;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: #151922;
+  border: 1px solid var(--border-strong);
+  border-left: none;
+  border-bottom: none;
+  border-radius: 0 6px 0 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.domain-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+/* ---------- Writing a message ---------- */
+
+.modal.compose {
+  display: flex;
+  flex-direction: column;
+  width: 720px;
+  height: min(680px, calc(100vh - 40px));
+  padding: 0;
+  overflow: hidden;
+}
+
+.compose-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 12px 12px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.compose-header h3 {
+  margin: 0;
+}
+
+.compose-header .icon-btn {
+  font-size: 20px;
+  line-height: 1;
+  width: 32px;
+  height: 32px;
+}
+
+.compose-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.compose-field label {
+  flex: 0 0 56px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.compose-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 0;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: none;
+  border: none;
+  outline: none;
+}
+
+.compose-field select {
+  margin: 6px 0;
+}
+
+.compose-body {
+  flex: 1;
+  min-height: 120px;
+  padding: 14px 20px;
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text);
+  background: none;
+  border: none;
+  outline: none;
+  resize: none;
+}
+
+.compose-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 96px;
+  padding: 8px 20px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+
+.compose .error-message {
+  margin: 0;
+  padding: 8px 20px;
+}
+
+.compose-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+}
+
+.compose-footer .btn {
+  padding: 8px 16px;
+  font-size: 13px;
+}
+
+.compose-spacer {
+  flex: 1;
+}
+
+/* ---------- Dialogs ---------- */
+
+.modal-details {
+  margin: -8px 0 20px;
+  padding: 10px 12px 10px 28px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.pref-row.pref-static {
+  cursor: default;
+}
+
+.pref-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pref-text strong {
+  font-size: 13.5px;
+}
+
+.pref-text span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.pref-row .btn {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.pref-note {
+  margin: 14px 0 18px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.pref-note.warning {
+  padding: 10px 12px;
+  color: var(--warning);
+  background: rgba(251, 191, 36, 0.07);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  border-radius: 8px;
+}
+
+.pref-version {
+  margin-right: auto;
+  align-self: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---------- Accounts screen ---------- */
+
+.login-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.accounts-section {
+  margin-top: 24px;
+}
+
+.accounts-section h3 {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.accounts-section .btn-primary,
+.login-card > .btn-text {
+  width: 100%;
+  margin-top: 12px;
+}
+
+.account-item {
+  gap: 10px;
+}
+
+.account-item .account-info {
+  flex: 1;
+}
+
+/* ---------- Toast ---------- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(560px, calc(100vw - 40px));
+  padding: 10px 10px 10px 16px;
+  font-size: 13px;
+  color: var(--text);
+  background: #1b202b;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  transform: translateX(-50%);
+  animation: toast-in 0.18s ease-out;
+}
+
+.toast.success {
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.toast-message {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-action {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--primary-hover);
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.toast-action:hover {
+  background: var(--primary-soft);
+}
+
+.toast-close {
+  flex-shrink: 0;
+  padding: 0 6px;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--text-muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.toast-close:hover {
+  color: var(--text);
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translate(-50%, 8px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

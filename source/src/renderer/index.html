@@ -3,6 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!--
+    The page may only run its own scripts and styles and reach nothing over the
+    network on its own. Images are allowed from the web because an e-mail body
+    (shown in a sandboxed frame that inherits this policy) may load them when
+    the user asks; each frame narrows that down again with its own policy.
+  -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Mail Reader</title>
   <link rel="stylesheet" href="styles.css">
 </head>

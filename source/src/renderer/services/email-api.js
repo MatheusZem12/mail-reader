@@ -1,91 +1,49 @@
-export async function getTerms() {
-  return window.electronAPI.getTerms();
-}
+// The renderer's view of the main process: every function here goes through
+// the bridge preload.js exposes. Nothing else in the renderer touches it.
 
-export async function acceptTerms() {
-  return window.electronAPI.acceptTerms();
-}
+const api = window.electronAPI;
 
-export async function declineTerms() {
-  return window.electronAPI.declineTerms();
-}
+export const getTerms = () => api.getTerms();
+export const acceptTerms = () => api.acceptTerms();
+export const declineTerms = () => api.declineTerms();
 
-export async function getOAuthStatus() {
-  return window.electronAPI.getOAuthStatus();
-}
+export const getOAuthStatus = () => api.getOAuthStatus();
+export const getOAuthConfig = () => api.getOAuthConfig();
+export const saveOAuthConfig = (config) => api.saveOAuthConfig(config);
+export const getPreferences = () => api.getPreferences();
+export const savePreferences = (patch) => api.savePreferences(patch);
+export const getAppInfo = () => api.getAppInfo();
+export const getBodyZoom = () => api.getBodyZoom();
+export const setBodyZoom = (value) => api.setBodyZoom(value);
+export const openExternal = (url) => api.openExternal(url);
 
-export async function getOAuthConfig() {
-  return window.electronAPI.getOAuthConfig();
-}
+export const getAccounts = () => api.getAccounts();
+export const removeAccount = (id) => api.removeAccount(id);
+export const authGoogle = () => api.authGoogle();
+export const authMicrosoft = () => api.authMicrosoft();
 
-export async function saveOAuthConfig(config) {
-  return window.electronAPI.saveOAuthConfig(config);
-}
+export const listEmails = (options = {}) => api.listEmails(options);
+export const getEmail = (emailId, options = {}) => api.getEmail(emailId, options);
+// action: trash | delete | restore | archive | unarchive | spam | read | unread | star | unstar
+// view: the listing the row is in ({ folder, query, ... })
+export const emailAction = (emailId, action, view = {}) => api.emailAction(emailId, action, view);
+export const emptyFolder = (folder) => api.emptyFolder(folder);
+export const getUnreadCounts = () => api.getUnreadCounts();
+export const listDomains = (options = {}) => api.listDomains(options);
+export const getInlineImages = (emailId, messageId) => api.getInlineImages(emailId, messageId);
+export const sendEmail = (message) => api.sendEmail(message);
 
-export function openExternal(url) {
-  return window.electronAPI.openExternal(url);
-}
+export const pickAttachments = () => api.pickAttachments();
+export const saveAttachment = (emailId, messageId, attachmentId) => api.saveAttachment(emailId, messageId, attachmentId);
+export const showSavedFile = (path) => api.showSavedFile(path);
 
-export async function getAccounts() {
-  return window.electronAPI.getAccounts();
-}
+export const getAutomationRules = () => api.getAutomationRules();
+export const saveAutomationRule = (rule) => api.saveAutomationRule(rule);
+export const deleteAutomationRule = (id) => api.deleteAutomationRule(id);
 
-export async function removeAccount(id) {
-  return window.electronAPI.removeAccount(id);
-}
+export const notifyNewMail = (message) => api.notifyNewMail(message);
 
-export async function authGoogle() {
-  return window.electronAPI.authGoogle();
-}
-
-export async function authMicrosoft() {
-  return window.electronAPI.authMicrosoft();
-}
-
-export async function listEmails(options = {}) {
-  return window.electronAPI.listEmails(options);
-}
-
-export async function listDomains(options = {}) {
-  return window.electronAPI.listDomains(options);
-}
-
-export async function getEmail(emailId) {
-  return window.electronAPI.getEmail(emailId);
-}
-
-export async function deleteEmail(emailId, options = {}) {
-  return window.electronAPI.deleteEmail(emailId, options);
-}
-
-export async function restoreEmail(emailId, options = {}) {
-  return window.electronAPI.restoreEmail(emailId, options);
-}
-
-export async function emptyTrash() {
-  return window.electronAPI.emptyTrash();
-}
-
-export async function getAutomationRules() {
-  return window.electronAPI.getAutomationRules();
-}
-
-export async function saveAutomationRule(rule) {
-  return window.electronAPI.saveAutomationRule(rule);
-}
-
-export async function deleteAutomationRule(id) {
-  return window.electronAPI.deleteAutomationRule(id);
-}
-
-export async function getBodyZoom() {
-  return window.electronAPI.getBodyZoom();
-}
-
-export async function setBodyZoom(value) {
-  return window.electronAPI.setBodyZoom(value);
-}
-
-export function onZoomChange(callback) {
-  return window.electronAPI.onZoomChange(callback);
-}
+// Each returns the function that unsubscribes.
+export const onZoomChange = (callback) => api.onZoomChange(callback);
+export const onListTotal = (callback) => api.onListTotal(callback);
+export const onMenuCommand = (callback) => api.onMenuCommand(callback);

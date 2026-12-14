@@ -1,11 +1,10 @@
-const { app } = require('electron');
-const fs = require('fs');
-const path = require('path');
+// The user's OAuth configuration, in the app's local .env file. The user
+// pastes the codes on the setup screen and this module writes them — nothing is
+// embedded in the code or sent anywhere. To use the app on another computer,
+// copy the .env (or paste the codes again).
 
-// Writes the user's OAuth configuration to the machine's local .env file.
-// The user pastes the Client IDs on the app's setup screen and this module
-// persists it all locally — nothing is embedded in the code or sent to a server.
-// To use it on another computer, just copy the .env (or paste the codes again).
+const fs = require('fs');
+const { writeFileAtomic } = require('./files');
 
 const KEYS = {
   googleClientId: 'MAIL_READER_GOOGLE_CLIENT_ID',
@@ -19,43 +18,72 @@ const HEADER = [
   '# To use it on another computer, copy this file there.',
 ];
 
-function getEnvPath() {
-  return path.join(app.getAppPath(), '.env');
+// KEY=value lines; "#" comments and blank lines are skipped, and one pair of
+// surrounding quotes is dropped.
+function parseEnv(text) {
+  const values = {};
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (!match) continue;
+    let value = match[2];
+    const quoted = value.match(/^(["'])(.*)\1$/);
+    if (quoted) value = quoted[2];
+    values[match[1]] = value;
+  }
+  return values;
 }
 
-function getConfig() {
-  const config = {};
-  for (const [field, key] of Object.entries(KEYS)) {
-    config[field] = (process.env[key] || '').trim();
-  }
-  return config;
+function createEnvStore({ filePath, env = process.env }) {
+  return {
+    // Loads the file into `env` at startup. A variable already set in the real
+    // environment wins, as it does with dotenv.
+    load() {
+      let text = '';
+      try {
+        text = fs.readFileSync(filePath, 'utf-8');
+      } catch {
+        return;
+      }
+      for (const [key, value] of Object.entries(parseEnv(text))) {
+        if (env[key] === undefined) env[key] = value;
+      }
+    },
+
+    getConfig() {
+      const config = {};
+      for (const [field, key] of Object.entries(KEYS)) {
+        config[field] = (env[key] || '').trim();
+      }
+      return config;
+    },
+
+    saveConfig(config) {
+      let lines;
+      try {
+        lines = fs.readFileSync(filePath, 'utf-8').split(/\r?\n/);
+      } catch {
+        lines = [...HEADER, ''];
+      }
+
+      for (const [field, key] of Object.entries(KEYS)) {
+        if (!(field in config)) continue;
+        // One line per value, whatever was pasted.
+        const value = String(config[field] || '').replace(/[\r\n]+/g, '').trim();
+        env[key] = value; // applies at once, without restarting the app
+
+        const newLine = `${key}=${value}`;
+        const index = lines.findIndex((line) => line.trim().startsWith(`${key}=`));
+        if (index >= 0) {
+          lines[index] = newLine;
+        } else {
+          if (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+          lines.push(newLine, '');
+        }
+      }
+
+      writeFileAtomic(filePath, lines.join('\n').replace(/\n*$/, '\n'));
+    },
+  };
 }
 
-function saveConfig(config) {
-  const envPath = getEnvPath();
-  let lines = [];
-  if (fs.existsSync(envPath)) {
-    lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
-  } else {
-    lines = [...HEADER, ''];
-  }
-
-  for (const [field, key] of Object.entries(KEYS)) {
-    if (!(field in config)) continue;
-    const value = String(config[field] || '').trim();
-    process.env[key] = value; // applies at once, without restarting the app
-
-    const newLine = `${key}=${value}`;
-    const index = lines.findIndex((line) => line.trim().startsWith(`${key}=`));
-    if (index >= 0) {
-      lines[index] = newLine;
-    } else {
-      if (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
-      lines.push(newLine, '');
-    }
-  }
-
-  fs.writeFileSync(envPath, lines.join('\n').replace(/\n*$/, '\n'));
-}
-
-module.exports = { getConfig, saveConfig };
+module.exports = { createEnvStore, parseEnv, KEYS };

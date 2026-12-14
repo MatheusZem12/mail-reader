@@ -1,120 +1,122 @@
-const { google } = require('googleapis');
-const http = require('http');
-const { shell } = require('electron');
-const { URL } = require('url');
-const oauthConfig = require('./oauth-config');
-const accountStore = require('../storage/account-store');
+// Google sign-in: the OAuth 2.0 authorization-code flow for a "Desktop app"
+// client, with PKCE and a loopback redirect. Talks to Google's endpoints
+// directly — no SDK.
 
-const SCOPES = ['https://mail.google.com/'];
+const oauthConfig = require('./oauth-config');
+const { startRedirectListener, createPkce, createState } = require('./loopback');
+const { request, formBody, queryString } = require('../util/http');
+
+const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const PROFILE_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/profile';
+
+// The full-mailbox scope: reading, moving, permanently deleting and sending.
+const SCOPE = 'https://mail.google.com/';
 const REDIRECT_PORT = 42813;
 const REDIRECT_URI = `http://localhost:${REDIRECT_PORT}/oauth2callback`;
 
-function getClient() {
+function getCredentials() {
   const clientId = oauthConfig.getClientId('google');
-  if (!clientId) {
-    throw new Error(
-      'Google OAuth is not configured. Set MAIL_READER_GOOGLE_CLIENT_ID in the .env file (see the README).'
-    );
+  const clientSecret = oauthConfig.getClientSecret('google');
+  if (!clientId || !clientSecret) {
+    throw new Error('Google OAuth is not configured. Open "Set up OAuth" and paste your Client ID and Client Secret.');
   }
-  return new google.auth.OAuth2(clientId, oauthConfig.getClientSecret('google'), REDIRECT_URI);
+  return { clientId, clientSecret };
 }
 
-function startCallbackServer() {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      const url = new URL(req.url, `http://localhost:${REDIRECT_PORT}`);
-      const code = url.searchParams.get('code');
-      const error = url.searchParams.get('error');
-
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      if (code) {
-        res.end('<h1>Authorization complete!</h1><p>You can close this window.</p>');
-        server.close(() => resolve(code));
-      } else {
-        res.end(`<h1>Authorization error</h1><p>${error || 'Unknown'}</p>`);
-        server.close(() => reject(new Error(error || 'Authorization denied')));
-      }
-    });
-
-    server.listen(REDIRECT_PORT, () => {
-      console.log('Waiting for the OAuth callback on port', REDIRECT_PORT);
-    });
-
-    server.on('error', reject);
+function tokenRequest(params) {
+  return request(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: formBody(params),
+    // Exchanging a code or a refresh token twice is harmless.
+    idempotent: true,
   });
 }
 
-async function startAuthFlow() {
-  const oauth2Client = getClient();
+function expiresAtFrom(expiresIn) {
+  return Date.now() + (Number(expiresIn) || 3600) * 1000;
+}
 
-  // Only forces full consent if we don't have a refresh token yet.
-  // Asking for consent every time generates a new refresh token and can invalidate
-  // the previous one, besides being unnecessary to reconnect an already authorized account.
-  const existingAccounts = accountStore.getAccounts();
-  const hasExistingGoogleAccount = existingAccounts.some((a) => a.provider === 'google');
+async function startAuthFlow({ openExternal }) {
+  const { clientId, clientSecret } = getCredentials();
+  const { verifier, challenge } = createPkce();
+  const state = createState();
 
-  const authUrlOptions = {
+  const listener = await startRedirectListener({ port: REDIRECT_PORT, state });
+
+  const authUrl = AUTH_URL + queryString({
+    client_id: clientId,
+    redirect_uri: REDIRECT_URI,
+    response_type: 'code',
+    scope: SCOPE,
     access_type: 'offline',
-    scope: SCOPES,
-    include_granted_scopes: true,
-  };
-  if (!hasExistingGoogleAccount) {
-    authUrlOptions.prompt = 'consent';
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    // Consent is asked every time on purpose: it is the only way Google always
+    // returns a refresh token. Without it, reconnecting an account whose
+    // authorization had expired silently kept the dead token.
+    prompt: 'consent select_account',
+  });
+
+  try {
+    await openExternal(authUrl);
+  } catch (err) {
+    listener.cancel(new Error('Could not open the browser for the sign-in.'));
   }
 
-  const url = oauth2Client.generateAuthUrl(authUrlOptions);
+  const code = await listener.result;
+  const tokens = await tokenRequest({
+    grant_type: 'authorization_code',
+    code,
+    client_id: clientId,
+    client_secret: clientSecret,
+    redirect_uri: REDIRECT_URI,
+    code_verifier: verifier,
+  });
 
-  const codePromise = startCallbackServer();
-  shell.openExternal(url);
-
-  const code = await codePromise;
-  const { tokens } = await oauth2Client.getToken(code);
-
-  oauth2Client.setCredentials(tokens);
-  // Identifies the account through Gmail itself: the https://mail.google.com/ scope
-  // doesn't cover the userinfo endpoint (it would need openid/email), but it covers getProfile.
-  const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
-  const { data: profile } = await gmail.users.getProfile({ userId: 'me' });
-
-  const accountId = `google-${profile.emailAddress}`;
-  const existingAccount = accountStore.getAccountWithToken(accountId);
-
-  // If no refresh token came and we have none saved, we must force consent.
-  if (!tokens.refresh_token && !existingAccount?.refreshToken) {
-    throw new Error(
-      'Google returned no refresh token. Remove the account and connect it again with full consent.'
-    );
+  if (!tokens?.access_token) throw new Error('Google returned no access token.');
+  if (!tokens.refresh_token) {
+    throw new Error('Google returned no refresh token. Try again and accept the consent screen.');
   }
+
+  // The mail scope doesn't cover the userinfo endpoint, but it covers the
+  // Gmail profile — which is where the account's address comes from.
+  const profile = await request(PROFILE_URL, {
+    headers: { Authorization: `Bearer ${tokens.access_token}` },
+  });
+  const email = String(profile?.emailAddress || '').toLowerCase();
+  if (!email) throw new Error('Could not read the Gmail address of this account.');
 
   return {
-    id: accountId,
+    id: `google-${email}`,
     provider: 'google',
-    email: profile.emailAddress,
-    name: profile.emailAddress,
+    email,
+    name: email,
     accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token || existingAccount?.refreshToken,
-    expiresAt: tokens.expiry_date,
+    refreshToken: tokens.refresh_token,
+    expiresAt: expiresAtFrom(tokens.expires_in),
   };
 }
 
-async function refreshAccessToken(refreshToken) {
-  const oauth2Client = getClient();
-  oauth2Client.setCredentials({ refresh_token: refreshToken });
-  const { credentials } = await oauth2Client.refreshAccessToken();
+// Returns { accessToken, expiresAt, refreshToken? } — Google normally keeps the
+// same refresh token, but when it sends a new one it must replace the old.
+async function refreshAccessToken(account) {
+  if (!account.refreshToken) throw new Error('refresh token missing, reconnect the account');
+  const { clientId, clientSecret } = getCredentials();
+  const tokens = await tokenRequest({
+    grant_type: 'refresh_token',
+    refresh_token: account.refreshToken,
+    client_id: clientId,
+    client_secret: clientSecret,
+  });
+  if (!tokens?.access_token) throw new Error('Google returned no access token.');
   return {
-    accessToken: credentials.access_token,
-    expiresAt: credentials.expiry_date,
+    accessToken: tokens.access_token,
+    expiresAt: expiresAtFrom(tokens.expires_in),
+    refreshToken: tokens.refresh_token || undefined,
   };
 }
 
-function getGmailClient(accessToken) {
-  const auth = new google.auth.OAuth2();
-  auth.setCredentials({ access_token: accessToken });
-  return google.gmail({ version: 'v1', auth });
-}
-
-module.exports = {
-  startAuthFlow,
-  refreshAccessToken,
-  getGmailClient,
-};
+module.exports = { startAuthFlow, refreshAccessToken, REDIRECT_URI };

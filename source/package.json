@@ -1,11 +1,13 @@
 {
   "name": "mail-reader",
-  "version": "1.0.0",
-  "description": "A local e-mail reader built with Electron and Node.js",
+  "version": "2.0.0",
+  "description": "A local e-mail client for Gmail and Outlook, built with Electron",
   "main": "electron.js",
   "scripts": {
     "start": "electron .",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test \"test/unit/*.test.js\"",
+    "test:e2e": "node test/e2e/run.js",
+    "test:all": "npm test && npm run test:e2e"
   },
   "keywords": [
     "email",
@@ -15,13 +17,12 @@
     "desktop"
   ],
   "author": "Matheus <matheuslajazem@gmail.com>",
-  "license": "SEE LICENSE IN TERMOS-DE-USO.md",
-  "devDependencies": {
-    "electron": "^33.0.0"
+  "license": "SEE LICENSE IN ../TERMS-OF-USE.md",
+  "private": true,
+  "engines": {
+    "node": ">=20"
   },
-  "dependencies": {
-    "@azure/msal-node": "^2.16.0",
-    "dotenv": "^16.4.5",
-    "googleapis": "^144.0.0"
+  "devDependencies": {
+    "electron": "45.7.0"
   }
 }

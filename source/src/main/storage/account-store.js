@@ -1,109 +1,103 @@
-const { app, safeStorage } = require('electron');
-const fs = require('fs');
-const path = require('path');
+// The connected accounts and their tokens (accounts.json in the user data
+// directory). Tokens are encrypted; the rest is plain metadata.
 
-const ACCOUNTS_FILE = 'accounts.json';
+const { readJson, writeJson } = require('./files');
 
-function getAccountsPath() {
-  return path.join(app.getPath('userData'), ACCOUNTS_FILE);
-}
+function createAccountStore({ filePath, secretBox }) {
+  let accounts = null; // loaded on first use, then kept in memory
 
-function readFile() {
-  const filePath = getAccountsPath();
-  if (!fs.existsSync(filePath)) {
-    return [];
+  function load() {
+    if (!accounts) {
+      const data = readJson(filePath, []);
+      accounts = Array.isArray(data) ? data : [];
+    }
+    return accounts;
   }
-  try {
-    const data = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(data);
-  } catch {
-    return [];
+
+  function save() {
+    writeJson(filePath, accounts);
   }
-}
 
-function writeFile(accounts) {
-  const filePath = getAccountsPath();
-  fs.writeFileSync(filePath, JSON.stringify(accounts, null, 2));
-}
-
-function encrypt(text) {
-  if (!safeStorage.isEncryptionAvailable()) {
-    return Buffer.from(text).toString('base64');
+  // A token that can't be decrypted (the keyring changed, the file came from
+  // another machine) is treated as missing — the account asks to reconnect
+  // instead of the app failing to start.
+  function open(value) {
+    if (!value) return undefined;
+    try {
+      return secretBox.decrypt(value);
+    } catch {
+      return undefined;
+    }
   }
-  return safeStorage.encryptString(text).toString('base64');
-}
 
-function decrypt(encrypted) {
-  if (!safeStorage.isEncryptionAvailable()) {
-    return Buffer.from(encrypted, 'base64').toString('utf-8');
+  function publicView(account) {
+    return {
+      id: account.id,
+      provider: account.provider,
+      email: account.email,
+      name: account.name,
+      createdAt: account.createdAt,
+    };
   }
-  return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
-}
 
-function getAccounts() {
-  const accounts = readFile();
-  return accounts.map((account) => ({
-    id: account.id,
-    provider: account.provider,
-    email: account.email,
-    name: account.name,
-    createdAt: account.createdAt,
-  }));
-}
-
-function getAccountWithToken(id) {
-  const accounts = readFile();
-  const account = accounts.find((a) => a.id === id);
-  if (!account) return null;
   return {
-    ...account,
-    accessToken: decrypt(account.accessToken),
-    refreshToken: account.refreshToken ? decrypt(account.refreshToken) : undefined,
-    msalAccount: account.msalAccount ? JSON.parse(decrypt(account.msalAccount)) : undefined,
+    getAccounts() {
+      return load().map(publicView);
+    },
+
+    getAccount(id) {
+      const account = load().find((a) => a.id === id);
+      return account ? publicView(account) : null;
+    },
+
+    getAccountWithToken(id) {
+      const account = load().find((a) => a.id === id);
+      if (!account) return null;
+      return {
+        ...publicView(account),
+        expiresAt: account.expiresAt,
+        accessToken: open(account.accessToken),
+        refreshToken: open(account.refreshToken),
+      };
+    },
+
+    // Connecting an account that is already there replaces it. The same
+    // mailbox saved under an older id scheme is replaced too, instead of
+    // leaving a dead duplicate behind.
+    addAccount(account) {
+      const email = String(account.email || '').toLowerCase();
+      const previous = load().find((a) => a.id === account.id);
+      accounts = load().filter(
+        (a) => a.id !== account.id && !(a.provider === account.provider && String(a.email || '').toLowerCase() === email)
+      );
+      accounts.push({
+        id: account.id,
+        provider: account.provider,
+        email: account.email,
+        name: account.name,
+        accessToken: secretBox.encrypt(account.accessToken),
+        refreshToken: account.refreshToken ? secretBox.encrypt(account.refreshToken) : undefined,
+        expiresAt: account.expiresAt,
+        createdAt: previous?.createdAt || Date.now(),
+      });
+      save();
+      return publicView(accounts[accounts.length - 1]);
+    },
+
+    removeAccount(id) {
+      accounts = load().filter((a) => a.id !== id);
+      save();
+    },
+
+    updateTokens(id, { accessToken, expiresAt, refreshToken }) {
+      const account = load().find((a) => a.id === id);
+      if (!account) return;
+      account.accessToken = secretBox.encrypt(accessToken);
+      account.expiresAt = expiresAt;
+      if (refreshToken) account.refreshToken = secretBox.encrypt(refreshToken);
+      save();
+    },
   };
 }
 
-function addAccount(account) {
-  // Reconnecting the same account replaces the old entry instead of duplicating it.
-  const accounts = readFile().filter((a) => a.id !== account.id);
-  const newAccount = {
-    id: account.id,
-    provider: account.provider,
-    email: account.email,
-    name: account.name,
-    accessToken: encrypt(account.accessToken),
-    refreshToken: account.refreshToken ? encrypt(account.refreshToken) : undefined,
-    expiresAt: account.expiresAt,
-    createdAt: Date.now(),
-  };
-  if (account.msalAccount) {
-    newAccount.msalAccount = encrypt(JSON.stringify(account.msalAccount));
-  }
-  accounts.push(newAccount);
-  writeFile(accounts);
-}
-
-function removeAccount(id) {
-  const accounts = readFile().filter((a) => a.id !== id);
-  writeFile(accounts);
-}
-
-function updateTokens(id, accessToken, expiresAt, msalAccount) {
-  const accounts = readFile();
-  const index = accounts.findIndex((a) => a.id === id);
-  if (index === -1) return;
-  accounts[index].accessToken = encrypt(accessToken);
-  accounts[index].expiresAt = expiresAt;
-  if (msalAccount) {
-    accounts[index].msalAccount = encrypt(JSON.stringify(msalAccount));
-  }
-  writeFile(accounts);
-}
-
-module.exports = {
-  getAccounts,
-  getAccountWithToken,
-  addAccount,
-  removeAccount,
-  updateTokens,
-};
+module.exports = { createAccountStore };

@@ -1,33 +1,63 @@
-import { navigate } from '../app.js';
+// The main screen: folder nav, the unified list, the reading pane and
+// everything that acts on mail. The Automator and Domains tabs share the same
+// two panes and live in their own modules.
+
+import { navigate, onScreenDispose } from '../app.js';
 import {
   listEmails,
-  listDomains,
   getEmail,
-  deleteEmail,
-  restoreEmail,
-  emptyTrash,
+  emailAction,
+  emptyFolder,
   getAccounts,
-  getAutomationRules,
-  saveAutomationRule,
-  deleteAutomationRule,
+  getUnreadCounts,
+  getInlineImages,
+  saveAttachment,
+  showSavedFile,
   openExternal,
   getBodyZoom,
   setBodyZoom,
+  getPreferences,
+  savePreferences,
+  getAppInfo,
+  notifyNewMail,
   onZoomChange,
+  onListTotal,
+  onMenuCommand,
 } from '../services/email-api.js';
-import { confirmDialog, automationFormDialog } from '../services/dialogs.js';
+import { confirmDialog, preferencesDialog, isModalOpen } from '../services/dialogs.js';
+import {
+  escapeHtml,
+  fromName,
+  formatDateCompact,
+  formatDateFull,
+  formatBytes,
+  count,
+  needsReconnect,
+} from '../services/format.js';
+import { emailOf, parseMailto, parseUnsubscribe } from '../services/addresses.js';
+import { renderHtmlBody, hasRemoteContent } from '../services/html-body.js';
+import { showToast, hideToast } from '../services/toast.js';
+import { ICONS, iconOf } from '../services/icons.js';
+import { openCompose } from './compose.js';
+import { createAutomatorView } from './automator-view.js';
+import { createDomainsView } from './domains-view.js';
 
 const BASE_FONT_SIZE = 14;
 
-const STALE_MS = 2 * 60 * 1000; // resyncs in the background if the cache is older than this
+// A cached list older than this is refreshed in the background on entering.
+const STALE_MS = 2 * 60 * 1000;
+// How often the app looks for new mail on its own.
+const AUTO_CHECK_MS = 2 * 60 * 1000;
 
-// Limit of simultaneous deletions/restores. Selecting many e-mails
-// (now that Shift+arrow allows it) and deleting them all at once
-// fired one request per e-mail at the same time — the API rejected it with
-// "Too many concurrent requests for user" above a few dozen.
-const DELETE_CONCURRENCY = 5;
+// Simultaneous actions. Selecting many e-mails and acting on all of them fired
+// one request each at once — the APIs reject that above a few dozen.
+const ACTION_CONCURRENCY = 5;
 
-async function mapWithConcurrencySettled(items, limit, fn) {
+// Keyboard navigation moves the highlight at once but only fetches the body
+// after the user rests on a row this long (holding the arrow passes over many).
+const READ_DEBOUNCE_MS = 400;
+
+async function mapSettled(items, limit, fn) {
   const results = new Array(items.length);
   let cursor = 0;
   async function worker() {
@@ -44,91 +74,89 @@ async function mapWithConcurrencySettled(items, limit, fn) {
   return results;
 }
 
-const ICONS = {
-  trash: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>',
-  restore: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>',
-  mail: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>',
-  edit: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>',
-  bolt: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-  boltSmall: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-  notSpam: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V5l8-3 8 3v8z"></path><polyline points="9 11 11 13 15 9"></polyline></svg>',
-};
-
-// Side nav: mail folders first, screens of their own (which don't list
-// e-mails) after. The order here is the order on screen.
+// Side nav, in screen order: mail folders first, then the screens of their own.
 const NAV_ITEMS = [
-  {
-    folder: 'inbox',
-    label: 'Inbox',
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path></svg>',
-  },
-  {
-    folder: 'spam',
-    label: 'Spam',
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"></polygon><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>',
-  },
-  {
-    folder: 'trash',
-    label: 'Trash',
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>',
-  },
-  {
-    folder: 'automator',
-    label: 'Automator',
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-  },
-  {
-    folder: 'domains',
-    label: 'Domains',
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>',
-  },
+  { folder: 'inbox', label: 'Inbox', icon: 'inbox' },
+  { folder: 'starred', label: 'Starred', icon: 'star' },
+  { folder: 'sent', label: 'Sent', icon: 'send' },
+  { folder: 'archive', label: 'Archive', icon: 'archive' },
+  { folder: 'spam', label: 'Spam', icon: 'spam' },
+  { folder: 'trash', label: 'Trash', icon: 'trash' },
+  { separator: true },
+  { folder: 'automator', label: 'Automator', icon: 'bolt' },
+  { folder: 'domains', label: 'Domains', icon: 'globe' },
 ];
 
-// Folders that actually list e-mails (paging, selection, keyboard shortcuts).
-// "domains" and "automator" are screens of their own and stay out.
-const EMAIL_FOLDERS = ['inbox', 'spam', 'trash'];
+// The folders that list e-mails, with what changes from one to the other.
+const EMAIL_FOLDERS = {
+  inbox: { placeholder: 'Search by sender, subject or content…', empty: 'The inbox is empty.' },
+  starred: { placeholder: 'Search starred e-mails…', empty: 'No starred e-mails.' },
+  sent: { placeholder: 'Search sent e-mails…', empty: 'No sent e-mails.' },
+  archive: { placeholder: 'Search the archive…', empty: 'The archive is empty.' },
+  spam: { placeholder: 'Search spam…', empty: 'No e-mails marked as spam.' },
+  trash: { placeholder: 'Search the trash…', empty: 'The trash is empty.' },
+};
 
-function isEmailFolder(folder) {
-  return EMAIL_FOLDERS.includes(folder);
+const isEmailFolder = (folder) => Object.hasOwn(EMAIL_FOLDERS, folder);
+
+// Which moves make sense for a row, depending on the folder it is listed in.
+function movesFor(folder) {
+  return {
+    archive: folder === 'inbox',
+    unarchive: folder === 'archive',
+    spam: folder === 'inbox' || folder === 'archive',
+    restore: folder === 'trash' || folder === 'spam',
+    permanent: folder === 'trash',
+    readState: folder !== 'trash' && folder !== 'sent',
+    star: folder !== 'trash' && folder !== 'spam',
+  };
 }
+
+const MONTH_LABELS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
 
 export async function renderListScreen(container) {
   container.innerHTML = `
     <header class="app-header">
       <h1>Mail Reader</h1>
       <div class="header-center">
-      <div class="search-box">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-        <input type="text" id="search-input" placeholder="Search by sender, subject or content...">
-        <button class="search-clear" id="search-clear" title="Clear" hidden>&times;</button>
-      </div>
-      <div class="filter-wrap" id="filter-wrap">
-        <button class="icon-btn filter-toggle-btn" id="filter-toggle-btn" title="Filters">
-          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>
-          <span class="filter-badge" id="filter-badge" hidden></span>
-        </button>
-        <div class="filter-popover" id="filter-popover" hidden>
-          <div class="calendar-nav">
-            <button class="icon-btn" id="cal-prev-btn" title="Previous month">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-            </button>
-            <span class="calendar-month-label" id="calendar-month-label"></span>
-            <button class="icon-btn" id="cal-next-btn" title="Next month">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-            </button>
-          </div>
-          <div class="calendar-weekdays">
-            <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
-          </div>
-          <div class="calendar-grid" id="calendar-grid"></div>
-          <div class="filter-popover-footer">
-            <button class="btn-link" id="filter-clear-range">Clear period</button>
-            <button class="icon-btn sort-toggle-btn" id="sort-toggle-btn" title="Newest first">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><polyline points="19 12 12 19 5 12"></polyline></svg>
-            </button>
+        <div class="search-box">
+          ${iconOf('search', 16)}
+          <input type="text" id="search-input" placeholder="${EMAIL_FOLDERS.inbox.placeholder}" spellcheck="false">
+          <button class="search-clear" id="search-clear" title="Clear" hidden>&times;</button>
+        </div>
+        <div class="filter-wrap" id="filter-wrap">
+          <button class="icon-btn filter-toggle-btn" id="filter-toggle-btn" title="Filters">
+            ${ICONS.filter}
+            <span class="filter-badge" id="filter-badge" hidden></span>
+          </button>
+          <div class="filter-popover" id="filter-popover" hidden>
+            <div class="calendar-nav">
+              <button class="icon-btn" id="cal-prev-btn" title="Previous month">${iconOf('chevronLeft', 16)}</button>
+              <span class="calendar-month-label" id="calendar-month-label"></span>
+              <button class="icon-btn" id="cal-next-btn" title="Next month">${iconOf('chevronRight', 16)}</button>
+            </div>
+            <div class="calendar-weekdays">
+              <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+            </div>
+            <div class="calendar-grid" id="calendar-grid"></div>
+            <div class="filter-options">
+              <label class="filter-option">
+                <input type="checkbox" id="filter-unread"> Unread only
+              </label>
+              <label class="filter-option" id="filter-account-row" hidden>
+                Account
+                <select id="filter-account"></select>
+              </label>
+            </div>
+            <div class="filter-popover-footer">
+              <button class="btn-link" id="filter-clear">Clear filters</button>
+              <button class="icon-btn sort-toggle-btn" id="sort-toggle-btn" title="Newest first">${iconOf('arrowDown', 16)}</button>
+            </div>
           </div>
         </div>
-      </div>
       </div>
       <div class="app-header-actions">
         <span class="sync-info" id="sync-info"></span>
@@ -137,20 +165,21 @@ export async function renderListScreen(container) {
           <button class="zoom-label" id="zoom-label" title="Reset zoom (Ctrl+0)">100%</button>
           <button class="icon-btn" id="zoom-in-btn" title="Zoom in (Ctrl+=)">+</button>
         </div>
-        <button class="icon-btn" id="refresh-btn" title="Sync now">
-          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.3"/></svg>
-        </button>
-        <button class="icon-btn" id="accounts-btn" title="Accounts">
-          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
-        </button>
+        <button class="icon-btn" id="refresh-btn" title="Sync now (F5)">${iconOf('refresh', 20)}</button>
+        <button class="icon-btn" id="preferences-btn" title="Preferences">${iconOf('settings', 20)}</button>
+        <button class="icon-btn" id="accounts-btn" title="Accounts">${iconOf('user', 20)}</button>
       </div>
     </header>
     <div class="app-body">
       <nav class="folder-nav" id="folder-nav">
-        ${NAV_ITEMS.map((item) => `
+        <button class="compose-btn" id="compose-btn" title="New message (C)">
+          ${ICONS.plus}<span class="folder-nav-label">New message</span>
+        </button>
+        ${NAV_ITEMS.map((item) => item.separator ? '<div class="folder-nav-separator"></div>' : `
           <button class="folder-nav-item ${item.folder === 'inbox' ? 'active' : ''}" data-folder="${item.folder}" title="${item.label}">
-            <span class="folder-nav-icon">${item.icon}</span>
+            <span class="folder-nav-icon">${iconOf(item.icon, 17)}</span>
             <span class="folder-nav-label">${item.label}</span>
+            <span class="folder-nav-badge" data-badge="${item.folder}" hidden></span>
           </button>
         `).join('')}
       </nav>
@@ -161,242 +190,109 @@ export async function renderListScreen(container) {
             <span class="selection-info" id="selection-info"></span>
             <button class="btn-action-text" id="new-automation-btn" hidden>+ New automation</button>
             <button class="btn-action-text" id="run-all-automations-btn" hidden>▶ Run all</button>
+            <button class="btn-action-text" id="scan-all-btn" hidden>Scan the whole mailbox</button>
+            <button class="btn-action-text" id="read-selected" hidden></button>
+            <button class="btn-action-text" id="archive-selected" hidden></button>
             <button class="btn-action-text" id="restore-selected" hidden></button>
             <button class="btn-danger-text" id="delete-selected" hidden></button>
-            <button class="btn-danger-text" id="empty-trash-btn" hidden>Empty trash</button>
+            <button class="btn-danger-text" id="empty-folder-btn" hidden></button>
           </div>
-          <div class="sync-errors" id="sync-errors" hidden></div>
-          <div id="email-list" class="email-list">
-            <div class="loading-state"><div class="spinner"></div>Loading e-mails...</div>
+          <div class="sync-errors" id="sync-errors" title="Click to dismiss" hidden></div>
+          <div id="email-list" class="email-list" tabindex="-1">
+            <div class="loading-state"><div class="spinner"></div>Loading e-mails…</div>
           </div>
         </div>
         <div class="split-divider" id="split-divider"></div>
         <div class="reading-pane" id="reading-pane"></div>
       </div>
     </div>
+    <div class="link-preview" id="link-preview" hidden></div>
   `;
 
-  const listEl = container.querySelector('#email-list');
-  const readingPane = container.querySelector('#reading-pane');
-  const searchInput = container.querySelector('#search-input');
-  const searchClear = container.querySelector('#search-clear');
-  const selectAllEl = container.querySelector('#select-all');
-  const selectionInfo = container.querySelector('#selection-info');
-  const deleteSelectedBtn = container.querySelector('#delete-selected');
-  const restoreSelectedBtn = container.querySelector('#restore-selected');
-  const emptyTrashBtn = container.querySelector('#empty-trash-btn');
-  const newAutomationBtn = container.querySelector('#new-automation-btn');
-  const runAllAutomationsBtn = container.querySelector('#run-all-automations-btn');
-  const filterWrapEl = container.querySelector('#filter-wrap');
-  const filterToggleBtn = container.querySelector('#filter-toggle-btn');
-  const filterBadge = container.querySelector('#filter-badge');
-  const filterPopover = container.querySelector('#filter-popover');
-  const calPrevBtn = container.querySelector('#cal-prev-btn');
-  const calNextBtn = container.querySelector('#cal-next-btn');
-  const calendarMonthLabel = container.querySelector('#calendar-month-label');
-  const calendarGrid = container.querySelector('#calendar-grid');
-  const filterClearRangeBtn = container.querySelector('#filter-clear-range');
-  const sortToggleBtn = container.querySelector('#sort-toggle-btn');
-  const syncErrorsEl = container.querySelector('#sync-errors');
-  const syncInfoEl = container.querySelector('#sync-info');
-  const refreshBtn = container.querySelector('#refresh-btn');
-  const accountsBtn = container.querySelector('#accounts-btn');
+  const $ = (selector) => container.querySelector(selector);
+  const listEl = $('#email-list');
+  const readingPane = $('#reading-pane');
+  const searchInput = $('#search-input');
+  const searchClear = $('#search-clear');
+  const selectAllEl = $('#select-all');
+  const selectionInfo = $('#selection-info');
+  const readSelectedBtn = $('#read-selected');
+  const archiveSelectedBtn = $('#archive-selected');
+  const restoreSelectedBtn = $('#restore-selected');
+  const deleteSelectedBtn = $('#delete-selected');
+  const emptyFolderBtn = $('#empty-folder-btn');
+  const filterWrapEl = $('#filter-wrap');
+  const filterBadge = $('#filter-badge');
+  const filterPopover = $('#filter-popover');
+  const calendarMonthLabel = $('#calendar-month-label');
+  const calendarGrid = $('#calendar-grid');
+  const filterUnreadEl = $('#filter-unread');
+  const filterAccountRow = $('#filter-account-row');
+  const filterAccountEl = $('#filter-account');
+  const sortToggleBtn = $('#sort-toggle-btn');
+  const syncErrorsEl = $('#sync-errors');
+  const syncInfoEl = $('#sync-info');
+  const refreshBtn = $('#refresh-btn');
   const folderNavItems = container.querySelectorAll('.folder-nav-item');
-  const zoomOutBtn = container.querySelector('#zoom-out-btn');
-  const zoomInBtn = container.querySelector('#zoom-in-btn');
-  const zoomLabel = container.querySelector('#zoom-label');
-  const listPaneEl = container.querySelector('#list-pane');
+  const zoomLabel = $('#zoom-label');
+  const listPaneEl = $('#list-pane');
   const splitViewEl = container.querySelector('.split-view');
-  const splitDivider = container.querySelector('#split-divider');
+  const splitDivider = $('#split-divider');
+  const linkPreview = $('#link-preview');
+
+  // Every global listener, timer and subscription of this screen goes away
+  // with it (see onScreenDispose at the end).
+  const teardown = new AbortController();
+  const disposers = [];
+  let disposed = false;
+
+  // ---------------- State ----------------
 
   let emails = [];
   let folder = 'inbox';
   let query = '';
-  let dateFrom = ''; // 'YYYY-MM-DD' or '' (no lower bound)
-  let dateTo = ''; // 'YYYY-MM-DD' or '' (no upper bound)
-  let sortOrder = 'desc'; // 'desc' = newest first (default); 'asc' = oldest first
-  let filterPopoverOpen = false;
-  let calendarViewDate = new Date(new Date().getFullYear(), new Date().getMonth(), 1); // month shown in the popover
-  let rangeStart = null; // selection in progress on the calendar (Date); it only becomes dateFrom/dateTo once the range closes
-  let rangeEnd = null;
-  let hoverDate = null; // day under the mouse, to preview the range before closing it
-  // Created early (not only in the "Keyboard shortcuts" section) because the
-  // filter popover also needs it to close on an outside click, before that section.
-  const keyboardController = new AbortController();
-  let openId = null;
-  let syncing = false;
+  let dateFrom = ''; // 'YYYY-MM-DD' or ''
+  let dateTo = '';
+  let sortOrder = 'desc'; // 'desc' = newest first
+  let unreadOnly = false;
+  let accountFilter = ''; // an account id, or '' for all
   let hasMore = true;
+  let total = null; // the listing's real total (null until the server says)
+  let syncing = false;
   let loadingMore = false;
-  let total = null; // the folder's real total on the server (null until the 1st answer arrives)
-  let focusId = null; // row "in focus" by keyboard (independent of which one is open for reading)
-  let selectionAnchorId = null; // the (fixed) starting point of the Shift+arrow selection session
-  let selectionSessionLow = null; // lowest index reached in this session
-  let selectionSessionHigh = null; // highest index reached in this session
-  let bodyZoom = 1; // e-mail body zoom, persisted and applied to all
-  let openBodyHosts = []; // { frame, pre } of each message already rendered in the open conversation (zoom applies to all)
-  let mutatingInFlight = false; // locks simultaneous delete/restore (holding Delete repeated too fast and the API rejected it with "too many concurrent requests")
+  let mutating = false; // one batch of actions at a time
+
+  let openId = null; // the conversation in the reading pane
+  let openThread = null; // its detail, once loaded
+  let focusId = null; // the row the keyboard is on
+  let selectionAnchorId = null; // where a Shift+arrow selection started
+  let selectionLow = null; // the lowest and highest index it reached
+  let selectionHigh = null;
   const selectedIds = new Set();
 
-  // --- "Domains" tab (a mode of its own, not an e-mail list) ---
-  let domains = [];
-  let domainsQuery = ''; // local filter — the scanned domains all stay in memory
-  let domainsHasMore = true;
-  let domainsLoadingMore = false;
-  let domainsSyncing = false;
-  let domainsScanned = 0;
-  let selectedDomain = null;
+  let accounts = [];
+  let preferences = { remoteImages: 'ask', notifications: true, trustedImageSenders: [] };
+  const imagesShownFor = new Set(); // message ids the user asked to show images for
+  let bodyZoom = 1;
+  let openBodies = []; // { frame } | { pre } of each message already rendered
+  let lastUndo = null; // { ids, action, view } of the last undoable move
+  let lastInboxUnread = null;
 
-  // --- "Automator" tab (saved cleanup rules) ---
-  let automationRules = [];
-  let automationQuery = ''; // local filter by name/sender
-  let running = false; // blocks re-entry while some run is in progress
+  const viewFilters = () => ({ folder, query, dateFrom, dateTo, sortOrder, unreadOnly, accountId: accountFilter });
+  const signatureOf = (f) => [f.folder, f.query, f.dateFrom, f.dateTo, f.sortOrder, f.unreadOnly ? 1 : 0, f.accountId || ''].join('\u0001');
+  // What is being asked of the server. If it changes while an answer is on its
+  // way, that answer is stale and must not be applied.
+  const currentSignature = () => signatureOf(viewFilters());
+  const rowOf = (id) => emails.find((e) => e.id === id) || null;
 
-  clearReadingPane();
+  // ---------------- Shared UI helpers ----------------
 
-  function updateZoomLabel() {
-    zoomLabel.textContent = `${Math.round(bodyZoom * 100)}%`;
+  function showErrors(errors) {
+    const list = (errors || []).filter(Boolean);
+    syncErrorsEl.hidden = list.length === 0;
+    syncErrorsEl.textContent = list.length ? `⚠ ${list.join(' · ')}` : '';
   }
-
-  function applyBodyZoom(newZoom) {
-    bodyZoom = Math.min(2, Math.max(0.5, Math.round(newZoom * 10) / 10));
-    updateZoomLabel();
-    setBodyZoom(bodyZoom);
-    for (const host of openBodyHosts) {
-      if (host.frame?._applyZoom) host.frame._applyZoom(bodyZoom);
-      if (host.pre) host.pre.style.fontSize = `${BASE_FONT_SIZE * bodyZoom}px`;
-    }
-  }
-
-  // Search is now done on the server (Gmail/Graph) — `emails` already comes filtered
-  // by the query when there is one; this function only exists to keep the many
-  // places in the code that work on "the list on screen" decoupled
-  // from how it was obtained.
-  function filteredEmails() {
-    return emails;
-  }
-
-  function renderList() {
-    const filtered = filteredEmails();
-
-    if (emails.length === 0) {
-      const emptyByFolder = {
-        trash: 'The trash is empty.',
-        spam: 'No e-mails marked as spam.',
-      };
-      const emptyMsg = query
-        ? `Nothing found for "${escapeHtml(query)}".`
-        : (emptyByFolder[folder] || 'No e-mails found.');
-      listEl.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
-      updateToolbar();
-      return;
-    }
-
-    const rowActionIcon = folder === 'trash' ? ICONS.restore : ICONS.trash;
-    const rowActionTitle = folder === 'trash' ? 'Restore to the inbox' : 'Move to the trash';
-    // In spam the row has two actions: take it out of spam ("not spam") or send
-    // it straight to the trash.
-    const showRowRestore = folder === 'spam';
-
-    const rows = filtered.map((email) => `
-      <div class="email-row ${email.isRead ? '' : 'unread'} ${email.id === openId ? 'open' : ''} ${email.id === focusId ? 'focused' : ''}" data-id="${escapeHtml(email.id)}">
-        <input type="checkbox" class="row-check" data-id="${escapeHtml(email.id)}" ${selectedIds.has(email.id) ? 'checked' : ''}>
-        <span class="provider-dot ${email.provider}" title="${email.provider === 'google' ? 'Gmail' : 'Outlook'} — ${escapeHtml(email.accountEmail)}"></span>
-        <div class="email-row-body">
-          <div class="email-row-line1">
-            <span class="email-row-from">${escapeHtml(fromName(email.from))}${email.messageCount > 1 ? ` <span class="email-row-count">${email.messageCount}</span>` : ''}</span>
-            <span class="email-row-date">${formatDateCompact(email.date)}</span>
-          </div>
-          <div class="email-row-line2">
-            <span class="email-row-subject">${escapeHtml(email.subject)}</span>${email.snippet ? `<span class="email-row-snippet"> — ${escapeHtml(email.snippet)}</span>` : ''}
-          </div>
-        </div>
-        <div class="email-row-actions">
-          ${showRowRestore ? `<button class="icon-btn row-restore" data-id="${escapeHtml(email.id)}" title="Not spam — move to the inbox">${ICONS.notSpam}</button>` : ''}
-          <button class="icon-btn row-action" data-id="${escapeHtml(email.id)}" title="${rowActionTitle}">${rowActionIcon}</button>
-        </div>
-      </div>
-    `).join('');
-
-    // Infinite scroll paging 50 at a time — it applies both to the normal listing
-    // and during a search (which is now paged on the server too).
-    let pagingRow = '';
-    if (loadingMore) {
-      pagingRow = '<div class="load-more-row"><div class="spinner spinner-small"></div></div>';
-    } else if (!hasMore) {
-      pagingRow = `<div class="load-more-row load-more-end">${query ? 'No more results' : 'No more e-mails'}</div>`;
-    }
-
-    listEl.innerHTML = rows + pagingRow;
-
-    listEl.querySelectorAll('.email-row').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('.row-check') || e.target.closest('.email-row-actions')) return;
-        openEmail(row.dataset.id);
-      });
-    });
-
-    listEl.querySelectorAll('.row-action').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (folder === 'trash') restoreEmails([btn.dataset.id]);
-        else removeEmails([btn.dataset.id], { permanent: false });
-      });
-    });
-
-    listEl.querySelectorAll('.row-restore').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        restoreEmails([btn.dataset.id]);
-      });
-    });
-
-    listEl.querySelectorAll('.row-check').forEach((check) => {
-      check.addEventListener('click', (e) => e.stopPropagation());
-      check.addEventListener('change', () => {
-        if (check.checked) selectedIds.add(check.dataset.id);
-        else selectedIds.delete(check.dataset.id);
-        updateToolbar();
-      });
-    });
-
-    updateToolbar();
-  }
-
-  function updateToolbar() {
-    const filtered = filteredEmails();
-    // Keeps the selection consistent with what exists in the list
-    const validIds = new Set(emails.map((e) => e.id));
-    for (const id of selectedIds) {
-      if (!validIds.has(id)) selectedIds.delete(id);
-    }
-    if (focusId && !validIds.has(focusId)) focusId = null;
-    if (selectionAnchorId && !validIds.has(selectionAnchorId)) {
-      selectionAnchorId = null;
-      selectionSessionLow = null;
-      selectionSessionHigh = null;
-    }
-
-    const count = selectedIds.size;
-    selectAllEl.checked = filtered.length > 0 && filtered.every((e) => selectedIds.has(e.id));
-    selectAllEl.indeterminate = count > 0 && !selectAllEl.checked;
-
-    // Always in the "X of Y" form, searching or not — only the word changes.
-    const unit = query ? 'result' : 'e-mail';
-    if (count > 0) {
-      selectionInfo.textContent = `${count} selected`;
-    } else if (total != null) {
-      selectionInfo.textContent = `${emails.length} of ${total} ${unit}${total !== 1 ? 's' : ''}`;
-    } else {
-      selectionInfo.textContent = `${emails.length} ${unit}${emails.length !== 1 ? 's' : ''}`;
-    }
-
-    restoreSelectedBtn.hidden = count === 0 || (folder !== 'trash' && folder !== 'spam');
-    restoreSelectedBtn.textContent = folder === 'spam' ? `Not spam (${count})` : `Restore (${count})`;
-    deleteSelectedBtn.hidden = count === 0;
-    deleteSelectedBtn.textContent = folder === 'trash' ? `Delete forever (${count})` : `Delete (${count})`;
-    // Independent of the selection — it empties the whole trash, not only what is checked.
-    emptyTrashBtn.hidden = folder !== 'trash' || emails.length === 0;
-  }
+  syncErrorsEl.addEventListener('click', () => showErrors([]));
 
   function updateSyncInfo(syncedAt) {
     if (!syncedAt) return;
@@ -404,1443 +300,1167 @@ export async function renderListScreen(container) {
     syncInfoEl.textContent = `Synced at ${time}`;
   }
 
-  function showSyncErrors(errors) {
-    if (errors && errors.length > 0) {
-      syncErrorsEl.hidden = false;
-      syncErrorsEl.textContent = `⚠ ${errors.join(' · ')}`;
-    } else {
-      syncErrorsEl.hidden = true;
+  const viewUi = (name) => ({
+    listEl,
+    readingPane,
+    refreshBtn,
+    showErrors,
+    updateSyncInfo,
+    setInfo: (text) => {
+      selectionInfo.textContent = text;
+    },
+    isActive: () => !disposed && folder === name,
+    onMailChanged: () => refreshUnreadCounts(),
+  });
+
+  const automator = createAutomatorView(viewUi('automator'), {
+    newBtn: $('#new-automation-btn'),
+    runAllBtn: $('#run-all-automations-btn'),
+  });
+  const domainsView = createDomainsView(viewUi('domains'), {
+    scanAllBtn: $('#scan-all-btn'),
+    // "from:" keeps it to who sent it — a bare word would also match the text.
+    onSeeEmails: (domain) => switchFolder('inbox', { presetQuery: `from:${domain}` }),
+    onCreateAutomation: (domain, name) => automator.createFor(domain, name),
+  });
+
+  // ---------------- The list ----------------
+
+  function rowHtml(email) {
+    const moves = movesFor(folder);
+    const who = folder === 'sent'
+      ? `To: ${escapeHtml((email.to || []).map(fromName).join(', ') || '(no recipient)')}`
+      : escapeHtml(fromName(email.from) || '(unknown sender)');
+    const classes = ['email-row'];
+    if (!email.isRead) classes.push('unread');
+    if (email.id === openId) classes.push('open');
+    if (email.id === focusId) classes.push('focused');
+
+    const actions = [];
+    if (moves.readState) {
+      actions.push(email.isRead
+        ? `<button class="icon-btn" data-row-action="unread" title="Mark as unread">${ICONS.mail}</button>`
+        : `<button class="icon-btn" data-row-action="read" title="Mark as read">${ICONS.mailOpen}</button>`);
+    }
+    if (moves.archive) actions.push(`<button class="icon-btn" data-row-action="archive" title="Archive">${ICONS.archive}</button>`);
+    if (moves.unarchive) actions.push(`<button class="icon-btn" data-row-action="unarchive" title="Move to the inbox">${ICONS.inbox}</button>`);
+    if (moves.restore) {
+      actions.push(folder === 'spam'
+        ? `<button class="icon-btn row-restore" data-row-action="restore" title="Not spam — move to the inbox">${ICONS.notSpam}</button>`
+        : `<button class="icon-btn row-restore" data-row-action="restore" title="Restore to the inbox">${ICONS.restore}</button>`);
+    }
+    actions.push(`<button class="icon-btn" data-row-action="${moves.permanent ? 'delete' : 'trash'}" title="${moves.permanent ? 'Delete forever' : 'Move to the trash'}">${ICONS.trash}</button>`);
+
+    return `
+      <div class="${classes.join(' ')}" data-id="${escapeHtml(email.id)}">
+        <input type="checkbox" class="row-check" ${selectedIds.has(email.id) ? 'checked' : ''} aria-label="Select">
+        ${moves.star ? `<button class="row-star ${email.isStarred ? 'on' : ''}" data-row-action="${email.isStarred ? 'unstar' : 'star'}" title="${email.isStarred ? 'Remove the star' : 'Star'}">${iconOf('star', 15)}</button>` : ''}
+        <span class="provider-dot ${email.provider}" title="${email.provider === 'google' ? 'Gmail' : 'Outlook'} — ${escapeHtml(email.accountEmail)}"></span>
+        <div class="email-row-body">
+          <div class="email-row-line1">
+            <span class="email-row-from">${who}${email.messageCount > 1 ? ` <span class="email-row-count">${email.messageCount}</span>` : ''}</span>
+            <span class="email-row-meta">${email.hasAttachments ? `<span class="email-row-clip" title="Has attachments">${iconOf('paperclip', 13)}</span>` : ''}<span class="email-row-date">${formatDateCompact(email.date)}</span></span>
+          </div>
+          <div class="email-row-line2">
+            <span class="email-row-subject">${escapeHtml(email.subject)}</span>${email.snippet ? `<span class="email-row-snippet"> — ${escapeHtml(email.snippet)}</span>` : ''}
+          </div>
+        </div>
+        <div class="email-row-actions">${actions.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderList() {
+    if (!isEmailFolder(folder)) return;
+
+    if (emails.length === 0) {
+      const filtered = query || dateFrom || dateTo || unreadOnly;
+      const message = query
+        ? `Nothing found for "${escapeHtml(query)}".`
+        : filtered ? 'No e-mails match these filters.' : EMAIL_FOLDERS[folder].empty;
+      listEl.innerHTML = `<div class="empty-state">${message}</div>`;
+      updateToolbar();
+      return;
+    }
+
+    let footer = '';
+    if (loadingMore) footer = '<div class="load-more-row"><div class="spinner spinner-small"></div></div>';
+    else if (!hasMore) footer = `<div class="load-more-row load-more-end">${query ? 'No more results' : 'No more e-mails'}</div>`;
+
+    // The list element stays; only its content is replaced, so the scroll
+    // position survives a re-render.
+    const scrollTop = listEl.scrollTop;
+    listEl.innerHTML = emails.map(rowHtml).join('') + footer;
+    listEl.scrollTop = scrollTop;
+    updateToolbar();
+  }
+
+  // Selection, focus and "open" change far more often than the rows do: those
+  // are updated in place instead of rebuilding the whole list.
+  function syncRowStates() {
+    for (const row of listEl.querySelectorAll('.email-row')) {
+      const id = row.dataset.id;
+      row.classList.toggle('open', id === openId);
+      row.classList.toggle('focused', id === focusId);
+      const check = row.querySelector('.row-check');
+      if (check) check.checked = selectedIds.has(id);
+    }
+    updateToolbar();
+  }
+
+  function updateToolbar() {
+    if (!isEmailFolder(folder)) return;
+    // Keeps the selection consistent with what is in the list.
+    const validIds = new Set(emails.map((e) => e.id));
+    for (const id of selectedIds) {
+      if (!validIds.has(id)) selectedIds.delete(id);
+    }
+    if (focusId && !validIds.has(focusId)) focusId = null;
+    if (selectionAnchorId && !validIds.has(selectionAnchorId)) resetSelectionSession();
+
+    const selected = selectedIds.size;
+    selectAllEl.checked = emails.length > 0 && selected === emails.length;
+    selectAllEl.indeterminate = selected > 0 && !selectAllEl.checked;
+
+    const unit = query ? 'result' : 'e-mail';
+    if (selected > 0) selectionInfo.textContent = `${selected} selected`;
+    else if (total != null) selectionInfo.textContent = `${emails.length} of ${count(total, unit)}`;
+    else selectionInfo.textContent = count(emails.length, unit);
+
+    const moves = movesFor(folder);
+    const chosen = emails.filter((e) => selectedIds.has(e.id));
+    const anyUnread = chosen.some((e) => !e.isRead);
+
+    readSelectedBtn.hidden = selected === 0 || !moves.readState;
+    readSelectedBtn.textContent = anyUnread ? `Mark as read (${selected})` : `Mark as unread (${selected})`;
+    readSelectedBtn.dataset.action = anyUnread ? 'read' : 'unread';
+    archiveSelectedBtn.hidden = selected === 0 || !(moves.archive || moves.unarchive);
+    archiveSelectedBtn.textContent = moves.unarchive ? `Move to the inbox (${selected})` : `Archive (${selected})`;
+    restoreSelectedBtn.hidden = selected === 0 || !moves.restore;
+    restoreSelectedBtn.textContent = folder === 'spam' ? `Not spam (${selected})` : `Restore (${selected})`;
+    deleteSelectedBtn.hidden = selected === 0;
+    deleteSelectedBtn.textContent = moves.permanent ? `Delete forever (${selected})` : `Delete (${selected})`;
+    // Independent of the selection — it empties the whole folder.
+    emptyFolderBtn.hidden = !(folder === 'trash' || folder === 'spam') || emails.length === 0 || selected > 0;
+    emptyFolderBtn.textContent = folder === 'spam' ? 'Empty spam' : 'Empty trash';
+  }
+
+  function resetSelectionSession() {
+    selectionAnchorId = null;
+    selectionLow = null;
+    selectionHigh = null;
+  }
+
+  function scrollRowIntoView(emailId) {
+    listEl.querySelector(`.email-row[data-id="${CSS.escape(emailId)}"]`)?.scrollIntoView({ block: 'nearest' });
+  }
+
+  // One listener each for the whole list: rows come and go, these stay.
+  listEl.addEventListener('click', (e) => {
+    if (!isEmailFolder(folder)) return;
+    const row = e.target.closest('.email-row');
+    if (!row) return;
+    const id = row.dataset.id;
+    if (e.target.closest('.row-check')) return; // handled by "change"
+    const action = e.target.closest('[data-row-action]')?.dataset.rowAction;
+    if (action) {
+      runAction([id], action);
+      return;
+    }
+    openEmail(id);
+  });
+
+  listEl.addEventListener('change', (e) => {
+    if (!isEmailFolder(folder) || !e.target.classList.contains('row-check')) return;
+    const id = e.target.closest('.email-row')?.dataset.id;
+    if (!id) return;
+    if (e.target.checked) selectedIds.add(id);
+    else selectedIds.delete(id);
+    updateToolbar();
+  });
+
+  listEl.addEventListener('scroll', () => {
+    if (listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight - 150) return;
+    if (folder === 'domains') domainsView.loadMore();
+    else if (isEmailFolder(folder)) loadMore();
+  }, { passive: true });
+
+  // ---------------- Reading pane ----------------
+
+  function updateZoomLabel() {
+    zoomLabel.textContent = `${Math.round(bodyZoom * 100)}%`;
+  }
+
+  function applyBodyZoom(value) {
+    bodyZoom = Math.min(2, Math.max(0.5, Math.round(value * 10) / 10));
+    updateZoomLabel();
+    setBodyZoom(bodyZoom).catch(() => {});
+    for (const body of openBodies) {
+      body.frame?._applyZoom?.(bodyZoom);
+      if (body.pre) body.pre.style.fontSize = `${BASE_FONT_SIZE * bodyZoom}px`;
     }
   }
 
-  // Updates the row highlight/focus at once (no network cost) — separate from
-  // fetching/rendering the body, which can be deferred (see scheduleOpenEmail).
-  function focusEmailRow(emailId, { resetSelection = true } = {}) {
-    openId = emailId;
-    focusId = emailId;
-    // Opening an e-mail by a normal click/arrow ends a range selection in
-    // progress; Shift+arrow calls this with resetSelection:false, since it keeps
-    // controlling the anchor itself between one press and the next.
-    if (resetSelection) {
-      selectionAnchorId = null;
-      selectionSessionLow = null;
-      selectionSessionHigh = null;
-    }
-    listEl.querySelectorAll('.email-row').forEach((row) => {
-      row.classList.toggle('open', row.dataset.id === emailId);
-      row.classList.toggle('focused', row.dataset.id === emailId);
-    });
-  }
-
-  const READ_DEBOUNCE_MS = 1500;
-  let openEmailDebounceTimer = null;
-
-  // Used by keyboard navigation (arrow/Shift+arrow): moves the highlight at
-  // once, but only fetches and renders the body if the user stays on that
-  // row for READ_DEBOUNCE_MS — avoids one request per row when holding the
-  // key and passing quickly over several (which caused "too many concurrent
-  // requests" API errors and a lot of useless loading in the pane).
-  function scheduleOpenEmail(emailId, options) {
-    focusEmailRow(emailId, options);
-    clearTimeout(openEmailDebounceTimer);
-    openEmailDebounceTimer = setTimeout(() => {
-      if (openId === emailId) openEmail(emailId, { ...options, skipFocus: true });
-    }, READ_DEBOUNCE_MS);
-  }
-
-  async function openEmail(emailId, { resetSelection = true, skipFocus = false } = {}) {
-    if (!skipFocus) focusEmailRow(emailId, { resetSelection });
-    clearTimeout(openEmailDebounceTimer); // a real open cancels any pending debounce
-
-    readingPane.innerHTML = '<div class="loading-state"><div class="spinner"></div>Loading e-mail...</div>';
-
-    try {
-      const email = await getEmail(emailId);
-      if (openId !== emailId) return; // the user already clicked another one
-
-      const deleteButton = folder === 'trash'
-        ? `<button class="icon-btn" id="reading-delete" title="Delete permanently">${ICONS.trash}</button>`
-        : `<button class="icon-btn" id="reading-delete" title="Move to the trash">${ICONS.trash}</button>`;
-      const restoreButton = folder === 'trash'
-        ? `<button class="icon-btn" id="reading-restore" title="Restore to the inbox">${ICONS.restore}</button>`
-        : folder === 'spam'
-          ? `<button class="icon-btn" id="reading-restore" title="Not spam — move to the inbox">${ICONS.notSpam}</button>`
-          : '';
-      const actions = restoreButton + deleteButton;
-
-      const messages = email.messages || [];
-      const lastIndex = messages.length - 1;
-
-      // The whole conversation stacked in a single message, like Gmail: the most
-      // recent comes open, the earlier ones stay collapsed (just sender + snippet
-      // + date) and expand on click.
-      const messagesHtml = messages.map((msg, index) => `
-        <div class="thread-message ${index === lastIndex ? 'expanded' : ''}" data-index="${index}">
-          <div class="thread-message-summary">
-            <span class="thread-message-from">${escapeHtml(fromName(msg.from))}</span>
-            <span class="thread-message-snippet">${escapeHtml(msg.snippet || '')}</span>
-            <span class="thread-message-date">${formatDateCompact(msg.date)}</span>
-          </div>
-          <div class="thread-message-detail">
-            <div class="detail-row"><strong>De:</strong> ${escapeHtml(msg.from)}</div>
-            <div class="detail-row"><strong>To:</strong> ${escapeHtml((msg.to || []).join(', '))}</div>
-            <div class="detail-row"><strong>Date:</strong> ${formatDateFull(msg.date)}</div>
-            ${msg.attachments?.length ? `<div class="attachments"><strong>Attachments:</strong> ${escapeHtml(msg.attachments.join(', '))}</div>` : ''}
-            <div class="thread-message-body-host"></div>
-          </div>
-        </div>
-      `).join('');
-
-      readingPane.innerHTML = `
-        <div class="reading-header">
-          <div class="reading-header-top">
-            <div class="email-meta">
-              <span class="provider-badge ${email.provider}">${email.provider === 'google' ? 'Gmail' : 'Outlook'}</span>
-              <span class="account-email">${escapeHtml(email.accountEmail)}</span>
-              ${messages.length > 1 ? `<span class="thread-count">${messages.length} messages</span>` : ''}
-            </div>
-            <div class="reading-actions">${actions}</div>
-          </div>
-          <h2>${escapeHtml(email.subject)}</h2>
-        </div>
-        <div class="thread-messages">${messagesHtml}</div>
-      `;
-
-      openBodyHosts = [];
-      const renderedIndices = new Set();
-
-      function renderMessageBody(index) {
-        if (renderedIndices.has(index)) return;
-        renderedIndices.add(index);
-        const msg = messages[index];
-        const block = readingPane.querySelector(`.thread-message[data-index="${index}"]`);
-        const bodyHost = block?.querySelector('.thread-message-body-host');
-        if (!bodyHost) return;
-
-        if (msg.bodyHtml) {
-          const frame = renderHtmlBody(bodyHost, msg.bodyHtml, {
-            onLinkClick: (href) => openExternal(href),
-            onKeydown: handleKeyboardShortcuts,
-            zoom: bodyZoom,
-          });
-          openBodyHosts.push({ frame });
-        } else {
-          const pre = document.createElement('pre');
-          pre.className = 'detail-body';
-          pre.textContent = msg.body;
-          pre.style.fontSize = `${BASE_FONT_SIZE * bodyZoom}px`;
-          bodyHost.replaceWith(pre);
-          openBodyHosts.push({ pre });
-        }
-      }
-
-      if (lastIndex >= 0) renderMessageBody(lastIndex);
-
-      readingPane.querySelectorAll('.thread-message-summary').forEach((summary) => {
-        summary.addEventListener('click', () => {
-          const block = summary.closest('.thread-message');
-          const index = Number(block.dataset.index);
-          const expanding = !block.classList.contains('expanded');
-          block.classList.toggle('expanded', expanding);
-          if (expanding) renderMessageBody(index);
-        });
-      });
-
-      readingPane.querySelector('#reading-delete').addEventListener('click', () => {
-        removeEmails([emailId], { permanent: folder === 'trash' });
-      });
-      readingPane.querySelector('#reading-restore')?.addEventListener('click', () => {
-        restoreEmails([emailId]);
-      });
-    } catch (err) {
-      if (openId !== emailId) return;
-      readingPane.innerHTML = `
-        <div class="empty-state">
-          <p>Error loading the e-mail:<br>${escapeHtml(err.message || 'Unknown error')}</p>
-        </div>
-      `;
-    }
+  function showLinkPreview(href) {
+    linkPreview.hidden = !href;
+    linkPreview.textContent = href || '';
   }
 
   function clearReadingPane() {
     openId = null;
-    openBodyHosts = [];
-    selectedDomain = null;
-
-    if (folder === 'automator') {
-      readingPane.innerHTML = `
-        <div class="empty-state reading-empty">
-          ${ICONS.bolt}
-          <p>Run progress shows up here</p>
-          <div class="automation-empty-hint">
-            Each automation holds one or more senders separated by ";" (e.g.
-            "acmebank;shopco;newsletter") and moves to the trash everything that
-            <strong>came</strong> from them — mentioning the name in the subject or
-            body doesn't count. The sender's address is split on "@", ".", "_", "-"
-            and the piece has to equal what you typed: "acmebank" catches
-            @e.acmebank.com and acmebank@gmail.com, but "acme" catches nothing.
-            Use ⚡ to run one, or "Run all" to run every enabled one — each
-            row's switch decides which ones go in.
-          </div>
-        </div>
-      `;
-      return;
-    }
-
-    if (folder === 'domains') {
-      readingPane.innerHTML = `
-        <div class="empty-state reading-empty">
-          ${ICONS.mail}
-          <p>Select a domain to see its details</p>
-        </div>
-      `;
-      return;
-    }
-
+    openThread = null;
+    openBodies = [];
+    showLinkPreview(null);
+    if (!isEmailFolder(folder)) return; // the other tabs draw their own
     readingPane.innerHTML = `
       <div class="empty-state reading-empty">
-        ${ICONS.mail}
+        ${ICONS.mailLarge}
         <p>Select an e-mail to read</p>
         <div class="reading-empty-shortcuts">
           <div><kbd>↑</kbd><kbd>↓</kbd> navigate</div>
-          <div><kbd>Shift</kbd> + <kbd>↑</kbd><kbd>↓</kbd> select several</div>
-          <div><kbd>Delete</kbd> delete</div>
+          <div><kbd>C</kbd> new message &nbsp; <kbd>R</kbd> reply &nbsp; <kbd>F</kbd> forward</div>
+          <div><kbd>E</kbd> archive &nbsp; <kbd>Delete</kbd> trash &nbsp; <kbd>Z</kbd> undo</div>
+          <div><kbd>S</kbd> star &nbsp; <kbd>U</kbd> read/unread &nbsp; <kbd>/</kbd> search</div>
         </div>
       </div>
     `;
   }
 
-  function afterMutation(ids, failed) {
-    const gone = new Set(ids);
-    const removedCount = emails.filter((e) => gone.has(e.id)).length;
-    emails = emails.filter((e) => !gone.has(e.id));
-    // Optimistic adjustment (the loadMore() just below, if it runs, fixes it to the server's real value).
-    if (total != null) total = Math.max(0, total - removedCount);
-    for (const id of gone) selectedIds.delete(id);
-    if (openId && gone.has(openId)) clearReadingPane();
-    renderList();
-    if (failed.length > 0) {
-      showSyncErrors([`${failed.length} e-mail(s) failed: ${failed[0].reason?.message || ''}`]);
-    }
-    // Refills e-mails removed from the list, bringing more from the server if there are any
-    // (and, on the way, fixes the displayed total to the server's real value).
-    if (gone.size > 0 && hasMore) {
-      loadMore();
-    }
+  // Moves the highlight at once (no network), separately from fetching the body.
+  function focusRow(emailId, { resetSelection = true } = {}) {
+    openId = emailId;
+    focusId = emailId;
+    // Opening by a click or a plain arrow ends a Shift+arrow selection.
+    if (resetSelection) resetSelectionSession();
+    syncRowStates();
   }
 
-  async function removeEmails(ids, { permanent }, nextId = null) {
-    // Ignores repeated calls while a deletion is already in progress —
-    // holding Delete makes the keyboard repeat much faster than the API
-    // handles in parallel, and that has already caused "too many concurrent requests" errors.
-    if (mutatingInFlight) return;
-    mutatingInFlight = true;
-    try {
-      const results = await mapWithConcurrencySettled(ids, DELETE_CONCURRENCY, (id) => deleteEmail(id, { permanent, folder, query, dateFrom, dateTo, sortOrder }));
-      const done = ids.filter((_, i) => results[i].status === 'fulfilled');
-      afterMutation(done, results.filter((r) => r.status === 'rejected'));
-      if (nextId && done.length > 0) {
-        openEmail(nextId);
-      }
-    } finally {
-      mutatingInFlight = false;
-    }
+  let openDebounce = null;
+  function scheduleOpen(emailId, options) {
+    focusRow(emailId, options);
+    clearTimeout(openDebounce);
+    openDebounce = setTimeout(() => {
+      if (openId === emailId) openEmail(emailId, { ...options, skipFocus: true });
+    }, READ_DEBOUNCE_MS);
   }
 
-  function scrollEmailIntoView(emailId) {
-    const row = listEl.querySelector(`.email-row[data-id="${CSS.escape(emailId)}"]`);
-    if (row) row.scrollIntoView({ block: 'nearest' });
+  function imagesAllowedFor(message) {
+    return preferences.remoteImages === 'always'
+      || imagesShownFor.has(message.id)
+      || preferences.trustedImageSenders.includes(emailOf(message.from));
   }
 
-  function handleKeyboardShortcuts(e) {
-    if (folder === 'domains' || folder === 'automator') return; // e-mail shortcuts don't apply to these screens
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
-    if (e.key === 'Delete') {
-      if (!openId) return;
-      const filtered = filteredEmails();
-      const index = filtered.findIndex((email) => email.id === openId);
-      if (index === -1) return;
-
-      e.preventDefault();
-      const nextEmail = filtered[index + 1] || filtered[index - 1] || null;
-      removeEmails([openId], { permanent: folder === 'trash' }, nextEmail?.id || null);
+  function handleBodyLink(href) {
+    const mailto = parseMailto(href);
+    if (mailto) {
+      compose({ mode: 'new', to: mailto.to, subject: mailto.subject, body: mailto.body });
       return;
     }
+    openExternal(href);
+  }
 
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const filtered = filteredEmails();
-      if (filtered.length === 0) return;
-      e.preventDefault();
+  async function openEmail(emailId, { resetSelection = true, skipFocus = false, refresh = false } = {}) {
+    if (!skipFocus) focusRow(emailId, { resetSelection });
+    clearTimeout(openDebounce); // a real open cancels a pending debounced one
+    openThread = null;
+    readingPane.innerHTML = '<div class="loading-state"><div class="spinner"></div>Loading e-mail…</div>';
 
-      const delta = e.key === 'ArrowDown' ? 1 : -1;
-      const currentId = focusId ?? openId;
-      let index = filtered.findIndex((email) => email.id === currentId);
+    let thread;
+    try {
+      thread = await getEmail(emailId, { refresh });
+    } catch (err) {
+      if (openId !== emailId) return;
+      readingPane.innerHTML = `
+        <div class="empty-state">
+          <p>Error loading the e-mail:<br>${escapeHtml(err.message || 'Unknown error')}</p>
+          <button class="btn btn-primary" id="reading-retry" style="margin-top: 16px;">Try again</button>
+        </div>
+      `;
+      readingPane.querySelector('#reading-retry')?.addEventListener('click', () => openEmail(emailId, { refresh: true }));
+      return;
+    }
+    if (openId !== emailId || disposed) return; // the user already moved on
 
-      if (e.shiftKey) {
-        // Shift+arrow opens a selection "window" from an anchor fixed
-        // for this session (until Shift is released and you move without it). Everything
-        // the window has already reached (selectionSessionLow..High) is under its control:
-        // whatever is inside the current window gets checked, whatever fell outside is
-        // unchecked — even if it had been checked by an earlier session.
-        // What this session never touched keeps whatever was already selected.
-        if (index === -1) {
-          index = delta > 0 ? 0 : filtered.length - 1;
-          selectionAnchorId = filtered[index].id;
-          selectionSessionLow = index;
-          selectionSessionHigh = index;
-        } else {
-          if (!selectionAnchorId) {
-            selectionAnchorId = filtered[index].id;
-            selectionSessionLow = index;
-            selectionSessionHigh = index;
-          }
-          index = Math.min(Math.max(index + delta, 0), filtered.length - 1);
+    openThread = thread;
+    renderThread(thread);
+
+    // Reading it is what marks it as read (not in the trash or in spam, where
+    // nothing should change just by looking).
+    const row = rowOf(emailId);
+    if (row && !row.isRead && movesFor(folder).readState && folder !== 'spam') setFlag([emailId], 'read');
+  }
+
+  function renderThread(thread) {
+    const emailId = thread.id;
+    const messages = thread.messages || [];
+    const lastIndex = messages.length - 1;
+    const moves = movesFor(folder);
+    const row = rowOf(emailId);
+    const starred = row ? row.isStarred : thread.isStarred;
+    const unsubscribe = parseUnsubscribe([...messages].reverse().find((m) => m.listUnsubscribe)?.listUnsubscribe);
+
+    const button = (id, title, icon, extra = '') =>
+      `<button class="icon-btn ${extra}" id="${id}" title="${title}">${icon}</button>`;
+
+    const actions = [
+      button('reading-reply', 'Reply (R)', ICONS.reply),
+      button('reading-reply-all', 'Reply to all (A)', ICONS.replyAll),
+      button('reading-forward', 'Forward (F)', ICONS.forward),
+      '<span class="reading-actions-separator"></span>',
+      moves.star ? button('reading-star', starred ? 'Remove the star (S)' : 'Star (S)', ICONS.star, starred ? 'star-on' : '') : '',
+      moves.readState ? button('reading-unread', 'Mark as unread (U)', ICONS.mail) : '',
+      moves.archive ? button('reading-archive', 'Archive (E)', ICONS.archive) : '',
+      moves.unarchive ? button('reading-unarchive', 'Move to the inbox', ICONS.inbox) : '',
+      moves.spam ? button('reading-spam', 'Mark as spam (!)', ICONS.spam) : '',
+      moves.restore ? button('reading-restore', folder === 'spam' ? 'Not spam — move to the inbox' : 'Restore to the inbox', folder === 'spam' ? ICONS.notSpam : ICONS.restore) : '',
+      button('reading-delete', moves.permanent ? 'Delete forever (Delete)' : 'Move to the trash (Delete)', ICONS.trash),
+    ].join('');
+
+    // The whole conversation stacked, as in webmail: the newest message open,
+    // the earlier ones collapsed to one line and expanded on click.
+    const messagesHtml = messages.map((msg, index) => {
+      const files = (msg.attachments || []).filter((a) => !a.inline);
+      return `
+        <div class="thread-message ${index === lastIndex ? 'expanded' : ''}" data-index="${index}">
+          <div class="thread-message-summary">
+            <span class="thread-message-from">${escapeHtml(fromName(msg.from) || msg.from)}</span>
+            <span class="thread-message-snippet">${escapeHtml(msg.snippet || '')}</span>
+            <span class="thread-message-date">${formatDateCompact(msg.date)}</span>
+          </div>
+          <div class="thread-message-detail">
+            <div class="detail-row"><strong>From:</strong> ${escapeHtml(msg.from)}</div>
+            <div class="detail-row"><strong>To:</strong> ${escapeHtml((msg.to || []).join(', '))}</div>
+            ${msg.cc?.length ? `<div class="detail-row"><strong>Cc:</strong> ${escapeHtml(msg.cc.join(', '))}</div>` : ''}
+            <div class="detail-row"><strong>Date:</strong> ${formatDateFull(msg.date)}</div>
+            ${files.length ? `
+              <div class="attachments">
+                ${files.map((a) => `
+                  <button class="attachment-chip" data-attachment="${escapeHtml(a.id)}" title="Save ${escapeHtml(a.name)}">
+                    ${iconOf('download', 14)}
+                    <span class="attachment-name">${escapeHtml(a.name)}</span>
+                    <span class="attachment-size">${formatBytes(a.size)}</span>
+                  </button>`).join('')}
+              </div>` : ''}
+            <div class="images-banner" hidden></div>
+            <div class="thread-message-body-host"></div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    readingPane.innerHTML = `
+      <div class="reading-header">
+        <div class="reading-header-top">
+          <div class="email-meta">
+            <span class="provider-badge ${thread.provider}">${thread.provider === 'google' ? 'Gmail' : 'Outlook'}</span>
+            <span class="account-email">${escapeHtml(thread.accountEmail)}</span>
+            ${messages.length > 1 ? `<span class="thread-count">${messages.length} messages</span>` : ''}
+          </div>
+          <div class="reading-actions">${actions}</div>
+        </div>
+        <h2>${escapeHtml(thread.subject)}</h2>
+        ${unsubscribe ? '<button class="btn-link unsubscribe-btn" id="reading-unsubscribe">Unsubscribe from this sender</button>' : ''}
+      </div>
+      <div class="thread-messages">${messagesHtml}</div>
+    `;
+    readingPane.scrollTop = 0;
+
+    openBodies = [];
+    const rendered = new Map(); // message index → what was rendered there
+
+    function renderBody(index) {
+      const msg = messages[index];
+      const block = readingPane.querySelector(`.thread-message[data-index="${index}"]`);
+      if (!block) return;
+      const previous = rendered.get(index);
+      let host = block.querySelector('.thread-message-body-host');
+      if (previous) {
+        // Rendering again (images were just allowed): swap the old body out.
+        host = document.createElement('div');
+        host.className = 'thread-message-body-host';
+        (previous.frame || previous.pre).replaceWith(host);
+        openBodies = openBodies.filter((b) => b !== previous);
+      }
+      if (!host) return;
+
+      let entry;
+      if (msg.bodyHtml) {
+        const allowed = imagesAllowedFor(msg);
+        const banner = block.querySelector('.images-banner');
+        const blocked = !allowed && hasRemoteContent(msg.bodyHtml);
+        banner.hidden = !blocked;
+        if (blocked) {
+          const sender = emailOf(msg.from);
+          banner.innerHTML = `
+            ${iconOf('imageOff', 15)}
+            <span>Remote images are blocked, so the sender can't tell that you opened this.</span>
+            <button class="btn-link" data-images="once">Show images</button>
+            ${sender ? `<button class="btn-link" data-images="always" title="${escapeHtml(sender)}">Always show from this sender</button>` : ''}
+          `;
         }
+        entry = {
+          frame: renderHtmlBody(host, msg.bodyHtml, {
+            allowRemoteImages: allowed,
+            zoom: bodyZoom,
+            loadInlineImages: () => getInlineImages(emailId, msg.id),
+            onLinkClick: handleBodyLink,
+            onLinkHover: showLinkPreview,
+            onKeydown: handleKeys,
+          }),
+        };
+      } else {
+        const pre = document.createElement('pre');
+        pre.className = 'detail-body';
+        pre.textContent = msg.body || '';
+        pre.style.fontSize = `${BASE_FONT_SIZE * bodyZoom}px`;
+        host.replaceWith(pre);
+        entry = { pre };
+      }
+      rendered.set(index, entry);
+      openBodies.push(entry);
+    }
 
-        selectionSessionLow = Math.min(selectionSessionLow, index);
-        selectionSessionHigh = Math.max(selectionSessionHigh, index);
+    if (lastIndex >= 0) renderBody(lastIndex);
 
-        focusId = filtered[index].id;
-        applyRangeSelection(selectionAnchorId, focusId, filtered, selectionSessionLow, selectionSessionHigh);
-        scrollEmailIntoView(focusId);
-        // It also opens in the reading pane, like normal navigation — it just doesn't
-        // reset the anchor, so the range can keep being extended afterwards.
-        // Debounced: holding Shift+arrow must not fetch one e-mail per row.
-        scheduleOpenEmail(focusId, { resetSelection: false });
-        renderList();
+    // One listener for the conversation: expand/collapse, attachments, images.
+    readingPane.querySelector('.thread-messages').addEventListener('click', async (e) => {
+      const block = e.target.closest('.thread-message');
+      if (!block) return;
+      const index = Number(block.dataset.index);
+      const msg = messages[index];
+
+      const chip = e.target.closest('[data-attachment]');
+      if (chip) {
+        chip.disabled = true;
+        try {
+          const saved = await saveAttachment(emailId, msg.id, chip.dataset.attachment);
+          if (saved) {
+            showToast(`Saved ${saved.name}`, { actionLabel: 'Show in folder', onAction: () => showSavedFile(saved.path), kind: 'success' });
+          }
+        } catch (err) {
+          showErrors([err.message || 'Could not save the attachment']);
+        } finally {
+          chip.disabled = false;
+        }
         return;
       }
 
-      const nextIndex = index === -1
-        ? (delta > 0 ? 0 : filtered.length - 1)
-        : Math.min(Math.max(index + delta, 0), filtered.length - 1);
-
-      if (nextIndex !== index || !openId) {
-        // Debounced: holding the arrow must not fire one request per row.
-        scheduleOpenEmail(filtered[nextIndex].id);
-        scrollEmailIntoView(filtered[nextIndex].id);
+      const images = e.target.closest('[data-images]')?.dataset.images;
+      if (images) {
+        imagesShownFor.add(msg.id);
+        if (images === 'always') {
+          const sender = emailOf(msg.from);
+          try {
+            preferences = await savePreferences({ trustedImageSenders: [...preferences.trustedImageSenders, sender] });
+          } catch {}
+        }
+        if (openId === emailId) renderBody(index);
+        return;
       }
-    }
+
+      if (e.target.closest('.thread-message-summary')) {
+        const expanding = !block.classList.contains('expanded');
+        block.classList.toggle('expanded', expanding);
+        if (expanding && !rendered.has(index)) renderBody(index);
+      }
+    });
+
+    const on = (id, handler) => readingPane.querySelector(`#${id}`)?.addEventListener('click', handler);
+    on('reading-reply', () => compose({ mode: 'reply' }));
+    on('reading-reply-all', () => compose({ mode: 'replyAll' }));
+    on('reading-forward', () => compose({ mode: 'forward' }));
+    on('reading-star', () => runAction([emailId], (rowOf(emailId)?.isStarred ?? thread.isStarred) ? 'unstar' : 'star'));
+    on('reading-unread', () => {
+      runAction([emailId], 'unread');
+      clearReadingPane();
+      syncRowStates();
+    });
+    on('reading-archive', () => runAction([emailId], 'archive'));
+    on('reading-unarchive', () => runAction([emailId], 'unarchive'));
+    on('reading-spam', () => runAction([emailId], 'spam'));
+    on('reading-restore', () => runAction([emailId], 'restore'));
+    on('reading-delete', () => runAction([emailId], moves.permanent ? 'delete' : 'trash'));
+    on('reading-unsubscribe', async () => {
+      if (!unsubscribe) return;
+      if (unsubscribe.type === 'mailto') {
+        const mailto = parseMailto(unsubscribe.value);
+        compose({ mode: 'new', accountId: thread.accountId, to: mailto?.to || '', subject: mailto?.subject || 'unsubscribe', body: mailto?.body || '' });
+        return;
+      }
+      let host = unsubscribe.value;
+      try {
+        host = new URL(unsubscribe.value).host;
+      } catch {}
+      const go = await confirmDialog({
+        title: 'Open the unsubscribe page?',
+        message: `The sender's page on ${host} will open in your browser.`,
+        confirmLabel: 'Open',
+      });
+      if (go) openExternal(unsubscribe.value);
+    });
   }
 
-  // Applies this Shift+arrow session's selection window. Rows inside the
-  // current window (between the anchor and the focus) get checked; rows the session
-  // reached before (sessionLow..sessionHigh) but that fell outside the
-  // current window get unchecked — even if they were checked before.
-  // Rows outside this session's reach aren't touched (it keeps other
-  // selections made before this session started).
-  function applyRangeSelection(anchorId, focusIdValue, filtered, sessionLow, sessionHigh) {
-    const anchorIndex = filtered.findIndex((email) => email.id === anchorId);
-    const focusIndex = filtered.findIndex((email) => email.id === focusIdValue);
-    if (anchorIndex === -1 || focusIndex === -1) return;
-
-    const windowStart = Math.min(anchorIndex, focusIndex);
-    const windowEnd = Math.max(anchorIndex, focusIndex);
-
-    for (let i = sessionLow; i <= sessionHigh; i++) {
-      const id = filtered[i]?.id;
-      if (!id) continue;
-      if (i >= windowStart && i <= windowEnd) selectedIds.add(id);
-      else selectedIds.delete(id);
-    }
+  function updateReadingStar() {
+    const btn = readingPane.querySelector('#reading-star');
+    if (!btn || !openId) return;
+    const starred = rowOf(openId)?.isStarred ?? openThread?.isStarred ?? false;
+    btn.classList.toggle('star-on', starred);
+    btn.title = starred ? 'Remove the star (S)' : 'Star (S)';
   }
 
-  async function restoreEmails(ids) {
-    if (mutatingInFlight) return;
-    mutatingInFlight = true;
+  // ---------------- Writing ----------------
+
+  // mode: new | reply | replyAll | forward — the last three act on the newest
+  // message of the open conversation.
+  async function compose({ mode = 'new', ...fields } = {}) {
+    if (isModalOpen()) return;
+    if (accounts.length === 0) {
+      showErrors(['Connect an account before writing a message.']);
+      return;
+    }
+    let options = { accounts, mode: 'new', accountId: accountFilter || accounts[0].id, ...fields };
+
+    if (mode !== 'new') {
+      if (!openThread) return;
+      const messages = openThread.messages.filter((m) => !m.isDraft);
+      const message = messages[messages.length - 1];
+      if (!message) return;
+      options = { accounts, mode, accountId: openThread.accountId, emailId: openThread.id, message };
+    }
+
+    const repliedTo = options.emailId;
+    const sent = await openCompose(options);
+    if (!sent || disposed) return;
+    // The conversation gained a message, and so did "Sent".
+    if (repliedTo && openId === repliedTo) openEmail(repliedTo, { refresh: true, skipFocus: true });
+    if (folder === 'sent') sync({ refresh: true });
+  }
+
+  // ---------------- Actions ----------------
+
+  const MOVE_ACTIONS = new Set(['trash', 'delete', 'restore', 'archive', 'unarchive', 'spam']);
+  const FLAG_PATCH = {
+    read: { isRead: true },
+    unread: { isRead: false },
+    star: { isStarred: true },
+    unstar: { isStarred: false },
+  };
+
+  function runAction(ids, action, options) {
+    if (ids.length === 0) return undefined;
+    return MOVE_ACTIONS.has(action) ? moveEmails(ids, action, options) : setFlag(ids, action);
+  }
+
+  // read / unread / star / unstar: the list changes at once and the request
+  // follows; whatever the server refuses is put back.
+  async function setFlag(ids, action) {
+    const patch = FLAG_PATCH[action];
+    const key = Object.keys(patch)[0];
+    const view = viewFilters();
+    const targets = ids.filter((id) => rowOf(id) && rowOf(id)[key] !== patch[key]);
+    if (targets.length === 0) return;
+
+    const apply = (list, value) => {
+      const wanted = new Set(list);
+      for (const email of emails) {
+        if (wanted.has(email.id)) email[key] = value;
+      }
+    };
+    apply(targets, patch[key]);
+    renderList();
+    updateReadingStar();
+    if (key === 'isRead') bumpUnreadBadge(targets, action === 'read' ? -1 : 1);
+
+    const results = await mapSettled(targets, ACTION_CONCURRENCY, (id) => emailAction(id, action, view));
+    const failed = targets.filter((_, i) => results[i].status === 'rejected');
+    if (failed.length > 0 && currentSignature() === signatureOf(view)) {
+      apply(failed, !patch[key]);
+      renderList();
+      updateReadingStar();
+      showErrors([`${count(failed.length, 'e-mail')} could not be updated: ${results.find((r) => r.status === 'rejected').reason?.message || ''}`]);
+    }
+    // A starred list no longer holds what lost its star.
+    if (action === 'unstar' && folder === 'starred' && currentSignature() === signatureOf(view)) {
+      removeFromList(targets.filter((id) => !failed.includes(id)));
+    }
+    refreshUnreadCounts();
+  }
+
+  function removeFromList(ids) {
+    const gone = new Set(ids);
+    const removed = emails.filter((e) => gone.has(e.id)).length;
+    emails = emails.filter((e) => !gone.has(e.id));
+    // Optimistic; the next page, if one is fetched, brings the real total.
+    if (total != null) total = Math.max(0, total - removed);
+    for (const id of gone) selectedIds.delete(id);
+    if (openId && gone.has(openId)) clearReadingPane();
+    renderList();
+    // Refills the list with what comes next on the server.
+    if (removed > 0 && hasMore) loadMore();
+  }
+
+  const UNDO = {
+    trash: { action: 'restore', from: 'trash', done: 'moved to the trash' },
+    archive: { action: 'unarchive', from: 'archive', done: 'archived' },
+    spam: { action: 'restore', from: 'spam', done: 'marked as spam' },
+  };
+
+  // trash / delete / restore / archive / unarchive / spam: the conversation
+  // leaves the list it is in. `openNext` opens that row afterwards (keyboard).
+  async function moveEmails(ids, action, { openNext = null } = {}) {
+    // Holding Delete repeats faster than the API takes in parallel.
+    if (mutating) return;
+
+    if (action === 'delete') {
+      const confirmed = await confirmDialog({
+        title: `Delete ${count(ids.length, 'e-mail')} forever?`,
+        message: 'This cannot be undone.',
+        confirmLabel: 'Delete forever',
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+
+    mutating = true;
+    const view = viewFilters();
     try {
-      const results = await mapWithConcurrencySettled(ids, DELETE_CONCURRENCY, (id) => restoreEmail(id, { folder, query, dateFrom, dateTo, sortOrder }));
+      const results = await mapSettled(ids, ACTION_CONCURRENCY, (id) => emailAction(id, action, view));
+      if (currentSignature() !== signatureOf(view) || disposed) return;
+
       const done = ids.filter((_, i) => results[i].status === 'fulfilled');
-      afterMutation(done, results.filter((r) => r.status === 'rejected'));
+      const failures = results.filter((r) => r.status === 'rejected');
+      removeFromList(done);
+      if (failures.length > 0) {
+        showErrors([`${count(failures.length, 'e-mail')} failed: ${failures[0].reason?.message || ''}`]);
+      }
+      if (done.length === 0) return;
+
+      const undo = UNDO[action];
+      if (undo && folder === 'inbox') {
+        lastUndo = { ids: done, action: undo.action, view: { folder: undo.from } };
+        showToast(`${count(done.length, 'e-mail')} ${undo.done}.`, { actionLabel: 'Undo', onAction: undoLast });
+      } else {
+        lastUndo = null;
+      }
+      if (openNext && rowOf(openNext)) openEmail(openNext);
+      refreshUnreadCounts();
     } finally {
-      mutatingInFlight = false;
+      mutating = false;
     }
   }
 
-  // A filter (search, period or order) changes what is being asked of the
-  // server — if it changes while an answer is still on its way, that
-  // answer is stale and must not be applied.
-  function currentRequestSignature() {
-    return `${folder}:${query}:${dateFrom}:${dateTo}:${sortOrder}`;
+  async function undoLast() {
+    if (!lastUndo || mutating) return;
+    const { ids, action, view } = lastUndo;
+    lastUndo = null;
+    hideToast();
+    mutating = true;
+    try {
+      const results = await mapSettled(ids, ACTION_CONCURRENCY, (id) => emailAction(id, action, view));
+      const failures = results.filter((r) => r.status === 'rejected');
+      if (failures.length > 0) showErrors([`${count(failures.length, 'e-mail')} could not be brought back: ${failures[0].reason?.message || ''}`]);
+    } finally {
+      mutating = false;
+    }
+    if (disposed) return;
+    if (isEmailFolder(folder)) sync({ refresh: true });
+    refreshUnreadCounts();
   }
+
+  // ---------------- Loading ----------------
 
   async function loadMore() {
-    if (loadingMore || !hasMore || syncing) return;
+    if (loadingMore || !hasMore || syncing || !isEmailFolder(folder)) return;
     loadingMore = true;
-    const requestedSignature = currentRequestSignature();
+    const requested = currentSignature();
     renderList();
 
     try {
-      const result = await listEmails({ folder, loadMore: true, query, dateFrom, dateTo, sortOrder, currentEmails: emails });
-      if (currentRequestSignature() === requestedSignature) {
+      const result = await listEmails({ ...viewFilters(), loadMore: true, currentEmails: emails });
+      if (currentSignature() === requested) {
         emails = result.emails;
         hasMore = result.hasMore;
-        total = result.total;
-        if (result.errors?.length) showSyncErrors(result.errors);
+        if (result.total != null) total = result.total;
+        if (result.errors?.length) showErrors(result.errors);
       }
     } catch (err) {
-      if (currentRequestSignature() === requestedSignature) {
-        showSyncErrors([err.message || 'Error loading more e-mails']);
+      if (currentSignature() === requested) {
+        // Stop asking for more on every scroll; "sync" starts over.
+        hasMore = false;
+        showErrors([err.message || 'Error loading more e-mails']);
       }
     } finally {
       loadingMore = false;
-      if (currentRequestSignature() === requestedSignature) renderList();
+      if (currentSignature() === requested && !disposed) renderList();
     }
   }
 
-  async function sync({ refresh }) {
-    if (syncing) return;
+  // quiet: a background refresh — no error screen, the list stays as it is.
+  async function sync({ refresh, quiet = false }) {
+    if (syncing || !isEmailFolder(folder)) return;
     syncing = true;
     refreshBtn.classList.add('spinning');
-    const requestedSignature = currentRequestSignature();
+    const requested = currentSignature();
+    let again = false;
 
     try {
-      const result = await listEmails({ refresh, folder, query, dateFrom, dateTo, sortOrder });
-      if (currentRequestSignature() !== requestedSignature) return; // changed tab/search/filter during the request
+      const result = await listEmails({ ...viewFilters(), refresh });
+      if (currentSignature() !== requested || disposed) return; // changed tab/search meanwhile
       emails = result.emails;
       hasMore = result.hasMore;
       total = result.total;
       updateSyncInfo(result.syncedAt);
-      showSyncErrors(result.errors);
+      showErrors(result.errors);
       renderList();
-
-      // Stale cache? Refreshes in the background without freezing the screen (only
-      // outside a search, which never uses the cache).
-      if (result.fromCache && Date.now() - result.syncedAt > STALE_MS) {
-        syncing = false;
-        refreshBtn.classList.remove('spinning');
-        return sync({ refresh: true });
-      }
+      // A conversation that left the folder elsewhere is no longer "open".
+      if (openId && !rowOf(openId)) clearReadingPane();
+      // A stale cache was good enough to paint; now get the real thing.
+      again = result.fromCache && Date.now() - result.syncedAt > STALE_MS;
     } catch (err) {
-      if (currentRequestSignature() !== requestedSignature) return;
-      if (emails.length === 0) {
-        const needsReconnect = /reconnect|authorization revoked|session expired|refresh token/i.test(err.message || '');
+      if (currentSignature() !== requested || disposed) return;
+      const message = err.message || 'Unknown error';
+      if (emails.length === 0 && !quiet) {
         listEl.innerHTML = `
           <div class="empty-state">
-            <p>Error ${query ? 'searching' : 'loading'} e-mails:<br>${escapeHtml(err.message || 'Unknown error')}</p>
-            <div style="display: flex; gap: 12px; justify-content: center; margin-top: 16px; flex-wrap: wrap;">
+            <p>Error ${query ? 'searching' : 'loading'} e-mails:<br>${escapeHtml(message).replace(/\n/g, '<br>')}</p>
+            <div class="empty-state-actions">
               <button class="btn btn-primary" id="retry-btn">Try again</button>
-              ${needsReconnect ? `<button class="btn" id="manage-accounts-btn">Manage accounts</button>` : ''}
+              ${needsReconnect(message) ? '<button class="btn" id="manage-accounts-btn">Manage accounts</button>' : ''}
             </div>
           </div>
         `;
         listEl.querySelector('#retry-btn')?.addEventListener('click', () => sync({ refresh: true }));
         listEl.querySelector('#manage-accounts-btn')?.addEventListener('click', () => navigate('login'));
-      } else {
-        showSyncErrors([err.message || 'Error syncing']);
+      } else if (!quiet) {
+        showErrors([message]);
       }
     } finally {
       syncing = false;
       refreshBtn.classList.remove('spinning');
     }
+    if (again) await sync({ refresh: true, quiet: true });
+    refreshUnreadCounts();
   }
 
-  // Restarts the listing from scratch — used when switching folders and changing the search,
-  // since both change what must be fetched from the server.
+  // Starts the listing over — whenever what is asked of the server changes.
   function restartListing() {
     emails = [];
-    hasMore = true; // optimistic; sync() adjusts it to the real value
+    hasMore = true; // optimistic; sync() sets the real value
     total = null;
     loadingMore = false;
     selectedIds.clear();
-    selectionAnchorId = null;
-    selectionSessionLow = null;
-    selectionSessionHigh = null;
+    resetSelectionSession();
+    lastUndo = null;
     clearReadingPane();
-    listEl.innerHTML = `<div class="loading-state"><div class="spinner"></div>${query ? 'Searching...' : 'Loading e-mails...'}</div>`;
+    showErrors([]);
+    listEl.scrollTop = 0;
+    listEl.innerHTML = `<div class="loading-state"><div class="spinner"></div>${query ? 'Searching…' : 'Loading e-mails…'}</div>`;
+    updateToolbar();
     sync({ refresh: false });
   }
 
-  // presetQuery is used by the "See e-mails from this sender" button on the
-  // Domains screen: switches to the Inbox with the search already filled in, in one step.
+  // The exact total of a big folder is counted in the background and arrives
+  // here when it is known.
+  disposers.push(onListTotal(({ filters, total: counted }) => {
+    if (signatureOf(filters) !== currentSignature()) return;
+    total = counted;
+    updateToolbar();
+  }));
+
+  // presetQuery: "See e-mails from this sender" on the Domains screen switches
+  // to the inbox with the search already filled in.
   function switchFolder(next, { presetQuery = null } = {}) {
     if (next === folder && presetQuery == null) return;
-    // Domains and Automator have local filters of their own, separate from the
-    // e-mail search — on entering or leaving either of them, we start from scratch.
-    const enteringSpecial = !isEmailFolder(next);
-    const leavingSpecial = !isEmailFolder(folder);
+    // The other tabs have local filters of their own, separate from the e-mail
+    // search — entering or leaving one starts from scratch.
+    const special = !isEmailFolder(next) || !isEmailFolder(folder);
+    if (folder === 'domains') domainsView.stop();
     folder = next;
     folderNavItems.forEach((item) => item.classList.toggle('active', item.dataset.folder === folder));
 
     if (presetQuery != null) {
       query = presetQuery;
       searchInput.value = presetQuery;
-      searchClear.hidden = presetQuery.length === 0;
-    } else if (enteringSpecial || leavingSpecial) {
+    } else if (special) {
       query = '';
-      domainsQuery = '';
-      automationQuery = '';
       searchInput.value = '';
-      searchClear.hidden = true;
     }
+    searchClear.hidden = searchInput.value.length === 0;
 
     selectedIds.clear();
-    // Buttons that only make sense outside the special screens.
-    newAutomationBtn.hidden = true;
-    runAllAutomationsBtn.hidden = true;
+    for (const btn of container.querySelectorAll('.list-toolbar button')) btn.hidden = true;
     clearReadingPane();
+    showErrors([]);
+    closeFilterPopover();
+    listEl.scrollTop = 0;
+
+    const emailFolder = isEmailFolder(folder);
+    selectAllEl.hidden = !emailFolder;
+    filterWrapEl.hidden = !emailFolder;
 
     if (folder === 'domains') {
-      searchInput.placeholder = 'Filter the loaded domains...';
-      selectAllEl.hidden = true;
-      restoreSelectedBtn.hidden = true;
-      deleteSelectedBtn.hidden = true;
-      emptyTrashBtn.hidden = true;
-      filterWrapEl.hidden = true;
-      closeFilterPopover();
-      startDomainsView();
+      searchInput.placeholder = 'Filter the loaded domains…';
+      domainsView.setQuery('');
+      domainsView.start();
     } else if (folder === 'automator') {
-      searchInput.placeholder = 'Filter automations...';
-      selectAllEl.hidden = true;
-      restoreSelectedBtn.hidden = true;
-      deleteSelectedBtn.hidden = true;
-      emptyTrashBtn.hidden = true;
-      newAutomationBtn.hidden = false;
-      filterWrapEl.hidden = true;
-      closeFilterPopover();
-      startAutomatorView();
+      searchInput.placeholder = 'Filter automations…';
+      automator.setQuery('');
+      automator.start();
     } else {
-      // The search is always within the open folder — the placeholder makes that clear.
-      const placeholderByFolder = {
-        trash: 'Search the trash...',
-        spam: 'Search spam...',
-      };
-      searchInput.placeholder = placeholderByFolder[folder] || 'Search by sender, subject or content...';
-      selectAllEl.hidden = false;
-      filterWrapEl.hidden = false;
+      searchInput.placeholder = EMAIL_FOLDERS[folder].placeholder;
       restartListing();
     }
   }
 
-  // --- Domains: who has e-mailed me (a proxy for "where I have an account") ---
+  // ---------------- Unread counters and new mail ----------------
 
-  function filteredDomains() {
-    if (!domainsQuery) return domains;
-    const q = domainsQuery.toLowerCase();
-    return domains.filter((d) => d.domain.toLowerCase().includes(q) || d.name.toLowerCase().includes(q));
-  }
-
-  function renderDomainsList() {
-    const filtered = filteredDomains();
-
-    if (domains.length === 0) {
-      listEl.innerHTML = '<div class="empty-state">No domains found yet.</div>';
-      updateDomainsToolbar();
-      return;
+  function paintBadges(counts) {
+    for (const badge of container.querySelectorAll('.folder-nav-badge')) {
+      const value = counts[badge.dataset.badge] || 0;
+      badge.hidden = value === 0;
+      badge.textContent = value > 999 ? '999+' : String(value);
     }
-
-    if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-state">Nothing found for "${escapeHtml(domainsQuery)}".</div>`;
-      updateDomainsToolbar();
-      return;
-    }
-
-    const rows = filtered.map((d) => `
-      <div class="domain-row ${d.domain === selectedDomain ? 'open' : ''}" data-domain="${escapeHtml(d.domain)}">
-        <div class="domain-row-body">
-          <div class="domain-row-line1">
-            <span class="domain-row-name">${escapeHtml(d.name)}</span>
-            <span class="domain-row-count">${d.count}</span>
-          </div>
-          <div class="domain-row-line2">${escapeHtml(d.domain)} · last seen ${formatDateCompact(d.lastSeen)}</div>
-        </div>
-      </div>
-    `).join('');
-
-    let pagingRow = '';
-    if (domainsLoadingMore) {
-      pagingRow = '<div class="load-more-row"><div class="spinner spinner-small"></div></div>';
-    } else if (!domainsHasMore) {
-      pagingRow = '<div class="load-more-row load-more-end">The whole mailbox has been scanned</div>';
-    }
-
-    listEl.innerHTML = rows + pagingRow;
-
-    listEl.querySelectorAll('.domain-row').forEach((row) => {
-      row.addEventListener('click', () => openDomain(row.dataset.domain));
-    });
-
-    updateDomainsToolbar();
+    document.title = counts.inbox > 0 ? `(${counts.inbox}) Mail Reader` : 'Mail Reader';
   }
 
-  function updateDomainsToolbar() {
-    const filtered = filteredDomains();
-    selectionInfo.textContent = domainsQuery
-      ? `${filtered.length} of ${domains.length} domains`
-      : `${domains.length} domain${domains.length !== 1 ? 's' : ''} · ${domainsScanned} e-mail${domainsScanned !== 1 ? 's' : ''} scanned`;
+  let badgeCounts = { inbox: 0, spam: 0 };
+  // Immediate feedback when rows of the open folder change read state; the
+  // real numbers follow from the server.
+  function bumpUnreadBadge(ids, delta) {
+    if (folder !== 'inbox' && folder !== 'spam') return;
+    badgeCounts = { ...badgeCounts, [folder]: Math.max(0, (badgeCounts[folder] || 0) + delta * ids.length) };
+    paintBadges(badgeCounts);
   }
 
-  function openDomain(domain) {
-    selectedDomain = domain;
-    listEl.querySelectorAll('.domain-row').forEach((row) => {
-      row.classList.toggle('open', row.dataset.domain === domain);
-    });
-
-    const info = domains.find((d) => d.domain === domain);
-    if (!info) return;
-
-    readingPane.innerHTML = `
-      <div class="reading-header">
-        <h2>${escapeHtml(info.name)}</h2>
-        <div class="detail-row"><strong>Domain:</strong> ${escapeHtml(info.domain)}</div>
-        <div class="detail-row"><strong>E-mails received:</strong> ${info.count}</div>
-        <div class="detail-row"><strong>First contact:</strong> ${formatDateFull(info.firstSeen)}</div>
-        <div class="detail-row"><strong>Last contact:</strong> ${formatDateFull(info.lastSeen)}</div>
-      </div>
-      <button class="btn btn-primary" id="see-domain-emails-btn" style="margin-top: 16px;">See e-mails from this sender</button>
-    `;
-
-    readingPane.querySelector('#see-domain-emails-btn').addEventListener('click', () => {
-      switchFolder('inbox', { presetQuery: info.domain });
-    });
-  }
-
-  async function startDomainsView() {
-    domains = [];
-    domainsHasMore = true;
-    domainsLoadingMore = false;
-    domainsScanned = 0;
-    selectedDomain = null;
-    listEl.innerHTML = '<div class="loading-state"><div class="spinner"></div>Scanning e-mails...</div>';
-    await loadDomains({ refresh: false });
-  }
-
-  async function loadDomains({ refresh }) {
-    if (domainsSyncing) return;
-    domainsSyncing = true;
-    refreshBtn.classList.add('spinning');
-
-    try {
-      const result = await listDomains({ refresh });
-      if (folder !== 'domains') return; // the user switched tabs during the request
-      domains = result.domains;
-      domainsHasMore = result.hasMore;
-      domainsScanned = result.scanned;
-      updateSyncInfo(result.syncedAt);
-      showSyncErrors(result.errors);
-      renderDomainsList();
-    } catch (err) {
-      if (folder !== 'domains') return;
-      if (domains.length === 0) {
-        listEl.innerHTML = `
-          <div class="empty-state">
-            <p>Error scanning e-mails:<br>${escapeHtml(err.message || 'Unknown error')}</p>
-            <button class="btn btn-primary" id="retry-btn" style="margin-top: 16px;">Try again</button>
-          </div>
-        `;
-        listEl.querySelector('#retry-btn')?.addEventListener('click', () => loadDomains({ refresh: true }));
-      } else {
-        showSyncErrors([err.message || 'Error scanning e-mails']);
-      }
-    } finally {
-      domainsSyncing = false;
-      refreshBtn.classList.remove('spinning');
-    }
-  }
-
-  async function loadMoreDomains() {
-    if (domainsLoadingMore || !domainsHasMore || domainsSyncing) return;
-    domainsLoadingMore = true;
-    renderDomainsList();
-
-    try {
-      const result = await listDomains({ loadMore: true });
-      if (folder !== 'domains') return;
-      domains = result.domains;
-      domainsHasMore = result.hasMore;
-      domainsScanned = result.scanned;
-      if (result.errors?.length) showSyncErrors(result.errors);
-    } catch (err) {
-      if (folder === 'domains') showSyncErrors([err.message || 'Error loading more domains']);
-    } finally {
-      domainsLoadingMore = false;
-      if (folder === 'domains') renderDomainsList();
-    }
-  }
-
-  // --- Automator: rules that move e-mails to the trash in bulk ---
-
-  function filteredRules() {
-    if (!automationQuery) return automationRules;
-    const q = automationQuery.toLowerCase();
-    return automationRules.filter(
-      (r) => (r.name || '').toLowerCase().includes(q) || (r.query || '').toLowerCase().includes(q)
-    );
-  }
-
-  function automationRunSummary(rule) {
-    if (!rule.lastRunAt) return 'never run';
-    return `last: ${rule.lastRunCount || 0} e-mail(s) on ${formatDateCompact(rule.lastRunAt)}`;
-  }
-
-  // Rules created before the toggle existed lack the field — they count as active.
-  function isRuleEnabled(rule) {
-    return rule.enabled !== false;
-  }
-
-  // Each rule term is a sender DOMAIN, not free text: "acme"
-  // means "e-mails coming from @acme...". It takes several separated by ";"
-  // — e.g. "acmebank;shopco;news" cleans all three at once — and tolerates the user
-  // typing with an "@" in front or the full domain ("shopco.com").
-  function ruleTerms(rule) {
-    return String(rule.query || '')
-      .split(';')
-      .map((t) => normalizeDomainTerm(t))
-      .filter(Boolean);
-  }
-
-  // Space is the only one that disappears without becoming a separator: "ACME BANK" is one
-  // word ("acmebank"). The other special characters stay and count as separators in the
-  // comparison; at the ends ("@shopco", "shopco.") they are just typing noise.
-  function normalizeDomainTerm(term) {
-    return String(term || '')
-      .toLowerCase()
-      .replace(/\s+/g, '')
-      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-  }
-
-  // The sender's address from the From header ("Name <x@domain.com>").
-  // Only the address: the display name is left out on purpose, otherwise someone
-  // named "Shopco" sending from a personal Gmail would match without being Shopco.
-  function senderAddress(from) {
-    const raw = String(from || '');
-    const inAngles = raw.match(/<([^>]+)>/);
-    const address = inAngles ? inAngles[1] : (raw.match(/\S+@\S+/)?.[0] || '');
-    return address.trim().toLowerCase();
-  }
-
-  // Every character that isn't a letter or a digit splits a piece: "@", ".", "_",
-  // "-", "+"... It applies to the address and to the term, so both are
-  // split the same way before comparing.
-  const PIECE_SEPARATOR = /[^\p{L}\p{N}]+/u;
-
-  // Comparison by piece, and EQUAL — no "starts with". It splits the whole
-  // address on the separators and requires one piece to be identical to the term:
-  //
-  //   x@e.acmebank.com         →  [x, e, acmebank, com]
-  //   acmebank@gmail.com       →  [acmebank, gmail, com]
-  //   no-reply_acmebank@...    →  [no, reply, acmebank, ...]
-  //   term "acmebank"          →  matches all three ✓ (before or after the @, either way)
-  //   term "acme"              →  no piece is "acme", so it matches nothing
-  //   term "bb"                →  no piece is "bb", so @abbott.com stays
-  //
-  // A term with a separator ("shopco.com", "acme-bank") counts as a sequence:
-  // its pieces must appear in the same order, right next to each other.
-  function addressMatchesTerm(address, term) {
-    if (!address || !term) return false;
-    const pieces = address.split(PIECE_SEPARATOR).filter(Boolean);
-    const wanted = term.split(PIECE_SEPARATOR).filter(Boolean);
-    if (wanted.length === 0 || wanted.length > pieces.length) return false;
-    return pieces.some((_, i) => wanted.every((w, j) => pieces[i + j] === w));
-  }
-
-  // What the provider search returns still matches subject/body — it is just a
-  // coarse sieve. This is what decides: without the sender filter, an
-  // e-mail that merely *mentions* "shopco" would go to the trash along with Shopco's.
-  // (In a conversation, the sender considered is the last message's — it is what the
-  // listing brings, the same that shows on the list row.)
-  function senderMatchesTerm(from, term) {
-    return addressMatchesTerm(senderAddress(from), term);
-  }
-
-  // The search sent to the provider: "from:" so Gmail/Graph already filter by
-  // sender, with the loose term in the OR because not every provider search matches
-  // part of a word inside the address — better to bring too much and sift it
-  // here than to miss an e-mail that should go.
-  function ruleSearchQuery(term) {
-    return `(from:${term} OR ${term})`;
-  }
-
-  function formatTerms(rule) {
-    const terms = ruleTerms(rule);
-    return terms.map((t) => `"${t}"`).join(', ');
-  }
-
-  // Two equal names make it impossible to know which rule is which in the list —
-  // and "Run all" becomes a lottery. Compared without accents/case/extra spaces.
-  function normalizeName(name) {
-    return String(name || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  }
-
-  function findDuplicateName(name, exceptId = null) {
-    const target = normalizeName(name);
-    return automationRules.find((r) => r.id !== exceptId && normalizeName(r.name) === target) || null;
-  }
-
-  function enabledRules() {
-    return automationRules.filter(isRuleEnabled);
-  }
-
-  function updateAutomatorToolbar() {
-    const count = automationRules.length;
-    const active = enabledRules().length;
-    selectionInfo.textContent = count === 0
-      ? '0 automations'
-      : `${count} ${count === 1 ? 'automation' : 'automations'} · ${active} active`;
-
-    // Offering "run all" only makes sense if some rule is active.
-    runAllAutomationsBtn.hidden = folder !== 'automator' || active === 0;
-    runAllAutomationsBtn.textContent = running ? 'Running...' : `▶ Run all (${active})`;
-    runAllAutomationsBtn.disabled = running;
-  }
-
-  async function startAutomatorView() {
-    listEl.innerHTML = '<div class="loading-state"><div class="spinner"></div>Loading automations...</div>';
-    try {
-      automationRules = await getAutomationRules();
-    } catch (err) {
-      automationRules = [];
-      showSyncErrors([err.message || 'Error loading automations']);
-    }
-    if (folder !== 'automator') return; // switched tabs during the load
-    renderAutomatorList();
-  }
-
-  function renderAutomatorList() {
-    updateAutomatorToolbar();
-    const filtered = filteredRules();
-
-    if (automationRules.length === 0) {
-      listEl.innerHTML = '<div class="empty-state">No automations yet.<br>Click "+ New automation" to create one.</div>';
-      return;
-    }
-    if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-state">Nothing found for "${escapeHtml(automationQuery)}".</div>`;
-      return;
-    }
-
-    listEl.innerHTML = filtered.map((rule) => {
-      const on = isRuleEnabled(rule);
-      return `
-      <div class="automation-row ${on ? '' : 'off'}" data-id="${escapeHtml(rule.id)}">
-        <label class="switch" title="${on ? 'Disable automation' : 'Enable automation'}">
-          <input type="checkbox" class="rule-toggle" data-id="${escapeHtml(rule.id)}" ${on ? 'checked' : ''}>
-          <span class="switch-track"></span>
-        </label>
-        <div class="automation-row-body">
-          <div class="automation-row-line1">
-            <span class="automation-row-name">${escapeHtml(rule.name)}</span>
-            ${on ? '' : '<span class="automation-off-badge">disabled</span>'}
-          </div>
-          <div class="automation-row-line2">${ruleTerms(rule).length > 1 ? 'remetentes' : 'remetente'}: ${escapeHtml(formatTerms(rule))} · ${automationRunSummary(rule)}</div>
-        </div>
-        <div class="automation-row-actions">
-          <button class="icon-btn action-run" data-id="${escapeHtml(rule.id)}" title="Run now">${ICONS.boltSmall}</button>
-          <button class="icon-btn action-edit" data-id="${escapeHtml(rule.id)}" title="Edit automation">${ICONS.edit}</button>
-          <button class="icon-btn action-delete" data-id="${escapeHtml(rule.id)}" title="Delete automation">${ICONS.trash}</button>
-        </div>
-      </div>
-    `;
-    }).join('');
-
-    const ruleOf = (btn) => automationRules.find((r) => r.id === btn.dataset.id);
-    const wire = (selector, handler) => {
-      listEl.querySelectorAll(selector).forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const rule = ruleOf(btn);
-          if (rule) handler(rule);
-        });
-      });
-    };
-    wire('.automation-row .action-run', (rule) => runRule(rule));
-    wire('.automation-row .action-edit', (rule) => showRuleForm(rule));
-    wire('.automation-row .action-delete', (rule) => removeRule(rule));
-
-    // Clicking the row (outside the buttons) opens the edit — the right pane is
-    // only for runs now, there's no "rule detail" to open any more.
-    listEl.querySelectorAll('.automation-row').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('.icon-btn') || e.target.closest('.switch')) return;
-        const rule = automationRules.find((r) => r.id === row.dataset.id);
-        if (rule) showRuleForm(rule);
-      });
-    });
-
-    listEl.querySelectorAll('.rule-toggle').forEach((toggle) => {
-      toggle.addEventListener('click', (e) => e.stopPropagation());
-      toggle.addEventListener('change', () => {
-        const rule = automationRules.find((r) => r.id === toggle.dataset.id);
-        if (rule) setRuleEnabled(rule, toggle.checked);
-      });
-    });
-  }
-
-  // Enabling/disabling touches no e-mail at all — it only decides whether the rule joins
-  // "Run all". Running a disabled rule by hand is still allowed.
-  async function setRuleEnabled(rule, enabled) {
-    const previous = isRuleEnabled(rule);
-    rule.enabled = enabled; // optimistic: the list already re-renders with the new state
-    renderAutomatorList();
-    try {
-      automationRules = await saveAutomationRule({ id: rule.id, enabled });
-    } catch (err) {
-      rule.enabled = previous;
-      showSyncErrors([err.message || 'Error saving the automation']);
-    }
-    if (folder === 'automator') renderAutomatorList();
-  }
-
-  // Creating and editing happen in a centered modal — the reading pane
-  // is kept for viewing/running the automation.
-  async function showRuleForm(rule = null) {
-    const isEdit = !!rule;
-    const values = await automationFormDialog({
-      rule,
-      validate: ({ name, query: q }) => {
-        if (!name || !q) return 'Fill in the name and the senders.';
-        if (ruleTerms({ query: q }).length === 0) return 'Enter at least one valid sender.';
-        const duplicate = findDuplicateName(name, isEdit ? rule.id : null);
-        if (duplicate) return `An automation named "${duplicate.name}" already exists. Pick another name.`;
-        return null;
-      },
-    });
-    if (!values) return; // cancelled
-
-    const id = isEdit ? rule.id : crypto.randomUUID();
-    try {
-      automationRules = await saveAutomationRule({
-        id,
-        name: values.name,
-        query: values.query,
-        enabled: isEdit ? isRuleEnabled(rule) : true,
-      });
-    } catch (err) {
-      showSyncErrors([err.message || 'Error saving automation']);
-      return;
-    }
-    if (folder !== 'automator') return;
-    renderAutomatorList();
-  }
-
-  async function removeRule(rule) {
-    const confirmed = await confirmDialog({
-      title: `Delete the automation "${rule.name}"?`,
-      message: 'Existing e-mails are not affected.',
-      confirmLabel: 'Delete',
-      danger: true,
-    });
-    if (!confirmed) return;
-    try {
-      automationRules = await deleteAutomationRule(rule.id);
-    } catch (err) {
-      showSyncErrors([err.message || 'Error deleting automation']);
-      return;
-    }
-    if (folder !== 'automator') return;
-    renderAutomatorList();
-  }
-
-  // Gathers every page of a search — the bulk deletion needs the whole
-  // list, not only the first page.
-  async function collectMatchingEmails(searchQuery) {
-    let result = await listEmails({ folder: 'inbox', query: searchQuery, sortOrder: 'desc' });
-    let all = result.emails;
-    let guard = 0; // guard against an infinite loop (if hasMore gets stuck on true)
-    while (result.hasMore && guard < 500) {
-      guard++;
-      const before = all.length;
-      result = await listEmails({ folder: 'inbox', loadMore: true, query: searchQuery, sortOrder: 'desc', currentEmails: all });
-      all = result.emails;
-      if (all.length === before) break;
-    }
-    return all;
-  }
-
-  // Fetches, one domain at a time, everything matching the rule. Sequential on
-  // purpose (each search already pages several times on the server) and without repeating
-  // e-mails: two terms of the same rule often land in the same conversation.
-  async function collectRuleMatches(rule, onSearch) {
-    const terms = ruleTerms(rule);
-    const seen = new Set();
-    const matches = []; // { id, query } — the query goes along because the deletion uses it to adjust the cache
-    for (let i = 0; i < terms.length; i++) {
-      onSearch?.({ term: terms[i], index: i, total: terms.length, found: matches.length });
-      const searchQuery = ruleSearchQuery(terms[i]);
-      for (const email of await collectMatchingEmails(searchQuery)) {
-        if (seen.has(email.id)) continue;
-        // Only what came FROM the domain goes; a mention in the subject/body doesn't count.
-        if (!senderMatchesTerm(email.from, terms[i])) continue;
-        seen.add(email.id);
-        matches.push({ id: email.id, query: searchQuery });
-      }
-    }
-    return matches;
-  }
-
-  // The core of running a rule, with no UI at all: fetches everything matching
-  // the terms, moves it to the trash and returns the summary. The caller decides
-  // how to show it (a single run in the rule's pane or "run all").
-  async function executeRule(rule, { onSearch, onProgress } = {}) {
-    const matches = await collectRuleMatches(rule, onSearch);
-    if (matches.length === 0) return { total: 0, okCount: 0, failCount: 0, networkDown: false };
-
-    let done = 0;
-    // If the network drops midway, there's no point insisting on each remaining e-mail:
-    // as soon as a connection error shows up, the following requests are
-    // short-circuited (avoids firing dozens of doomed requests).
-    let networkDown = false;
-    onProgress?.({ done: 0, total: matches.length });
-    const results = await mapWithConcurrencySettled(matches, DELETE_CONCURRENCY, async ({ id, query: searchQuery }) => {
-      if (networkDown) throw new Error('offline');
+  let countsTimer = null;
+  function refreshUnreadCounts() {
+    clearTimeout(countsTimer);
+    countsTimer = setTimeout(async () => {
       try {
-        const r = await deleteEmail(id, { permanent: false, folder: 'inbox', query: searchQuery });
-        done++;
-        onProgress?.({ done, total: matches.length });
-        return r;
-      } catch (err) {
-        if (isNetworkError(err)) networkDown = true;
-        throw err;
-      }
-    });
-    const okCount = results.filter((r) => r.status === 'fulfilled').length;
-
-    // Only records run stats if it actually moved something.
-    if (okCount > 0) {
-      try {
-        automationRules = await saveAutomationRule({ id: rule.id, lastRunAt: Date.now(), lastRunCount: okCount });
+        const counts = await getUnreadCounts();
+        if (disposed) return;
+        badgeCounts = counts;
+        lastInboxUnread = counts.inbox;
+        paintBadges(counts);
       } catch {}
-    }
-
-    return { total: matches.length, okCount, failCount: results.length - okCount, networkDown };
+    }, 1200);
   }
 
-  // A short text for a rule's result — the same sentence in a single run and
-  // in the bulk run, since both now use the same pane.
-  function runResultMessage({ total, okCount, failCount, networkDown }) {
-    if (total === 0) return { text: 'nothing found', cls: '' };
-    if (networkDown) return { text: `no connection — ${okCount} moved before it dropped`, cls: 'error' };
-    if (failCount > 0) return { text: `${okCount} moved, ${failCount} failed`, cls: 'error' };
-    return { text: `${okCount} e-mail(s) para a lixeira`, cls: 'success' };
-  }
-
-  // The run pane (right side). One row per rule — it serves both
-  // "Run all" and a single run.
-  function renderRunPanel(rules, title) {
-    readingPane.innerHTML = `
-      <div class="reading-header">
-        <div class="reading-header-top">
-          <div class="email-meta"><span class="automation-badge">Running</span></div>
-        </div>
-        <h2>${escapeHtml(title)}</h2>
-      </div>
-      <div class="run-all-list">
-        ${rules.map((rule) => `
-          <div class="run-all-item" data-id="${escapeHtml(rule.id)}">
-            <span class="run-all-item-name">${escapeHtml(rule.name)}</span>
-            <span class="run-all-item-status">queued</span>
-          </div>
-        `).join('')}
-      </div>
-      <div class="rule-run-status" id="run-all-summary"></div>
-    `;
-  }
-
-  // Runs a list of rules, one at a time. Sequential on purpose:
-  // each rule already fires DELETE_CONCURRENCY deletions in parallel, and running
-  // several together blows the API's simultaneous request limit.
-  async function runRules(rules, { confirmTitle, confirmMessage, panelTitle }) {
-    if (running) return;
-    if (rules.length === 0) return;
-
-    const confirmed = await confirmDialog({
-      title: confirmTitle,
-      message: confirmMessage,
-      confirmLabel: 'Run',
-      danger: true,
-    });
-    if (!confirmed) return;
-
-    running = true;
-    renderRunPanel(rules, panelTitle);
-    renderAutomatorList();
-
-    const setItemStatus = (id, html, cls = '') => {
-      const el = readingPane.querySelector(`.run-all-item[data-id="${CSS.escape(id)}"] .run-all-item-status`);
-      if (!el) return; // the pane was replaced — just ignore it
-      el.className = `run-all-item-status ${cls}`.trim();
-      el.innerHTML = html;
-    };
-    const setSummary = (html, cls = '') => {
-      const el = readingPane.querySelector('#run-all-summary');
-      if (!el) return;
-      el.className = `rule-run-status ${cls}`.trim();
-      el.innerHTML = html;
-    };
-
-    let totalMoved = 0;
-    let failedRules = 0;
+  // Runs on a timer: notices mail that arrived on its own and keeps the list
+  // on screen fresh — without disturbing whoever is in the middle of something.
+  async function checkNewMail() {
+    if (disposed || document.hidden && !preferences.notifications) return;
+    let counts;
     try {
-      for (let i = 0; i < rules.length; i++) {
-        const rule = rules[i];
-        setSummary(rules.length > 1
-          ? `<div class="spinner-small"></div>Running ${i + 1} of ${rules.length}: ${escapeHtml(rule.name)}...`
-          : `<div class="spinner-small"></div>Running "${escapeHtml(rule.name)}"...`);
-        readingPane.querySelector(`.run-all-item[data-id="${CSS.escape(rule.id)}"]`)?.classList.add('running');
-        setItemStatus(rule.id, 'procurando...');
-        try {
-          const result = await executeRule(rule, {
-            onSearch: ({ term, index, total }) => {
-              setItemStatus(rule.id, total > 1 ? `procurando "${escapeHtml(term)}" (${index + 1}/${total})...` : 'procurando...');
-            },
-            onProgress: ({ done, total }) => {
-              setItemStatus(rule.id, `movendo ${done} de ${total}...`);
-            },
-          });
-          totalMoved += result.okCount;
-          if (result.failCount > 0 || result.networkDown) failedRules++;
-          const { text, cls } = runResultMessage(result);
-          setItemStatus(rule.id, escapeHtml(text), cls);
-          // The network dropped: the next rules would only pile error upon error.
-          if (result.networkDown) {
-            setSummary('No stable internet connection — the run was stopped. Check the network and try again.', 'error');
-            return;
-          }
-        } catch (err) {
-          failedRules++;
-          setItemStatus(rule.id, escapeHtml(err.message || 'erro'), 'error');
-          if (isNetworkError(err)) {
-            setSummary('No internet connection — the run was stopped. Check your network and try again.', 'error');
-            return;
-          }
-        } finally {
-          readingPane.querySelector(`.run-all-item[data-id="${CSS.escape(rule.id)}"]`)?.classList.remove('running');
-        }
-      }
+      counts = await getUnreadCounts();
+    } catch {
+      return;
+    }
+    if (disposed) return;
+    const arrived = lastInboxUnread != null ? counts.inbox - lastInboxUnread : 0;
+    lastInboxUnread = counts.inbox;
+    badgeCounts = counts;
+    paintBadges(counts);
+    if (arrived > 0) {
+      notifyNewMail({
+        title: arrived === 1 ? 'New e-mail' : `${arrived} new e-mails`,
+        body: `${count(counts.inbox, 'unread e-mail')} in the inbox.`,
+      }).catch(() => {});
+    }
 
-      setSummary(
-        failedRules > 0
-          ? `✓ ${totalMoved} e-mail(s) moved to the trash. ${failedRules} automation(s) failed.`
-          : `✓ Done — ${totalMoved} e-mail(s) moved to the trash.`,
-        failedRules > 0 ? 'error' : 'success'
-      );
-    } finally {
-      running = false;
-      if (folder === 'automator') renderAutomatorList();
+    const idle = !syncing && !loadingMore && !mutating && selectedIds.size === 0 && !isModalOpen();
+    const atTop = listEl.scrollTop < 200;
+    const plainView = !query && !dateFrom && !dateTo;
+    if (isEmailFolder(folder) && idle && atTop && plainView && (arrived > 0 || folder !== 'inbox' || emails.length <= 50)) {
+      sync({ refresh: true, quiet: true });
     }
   }
+  const autoCheck = setInterval(checkNewMail, AUTO_CHECK_MS);
+  disposers.push(() => clearInterval(autoCheck));
 
-  function runRule(rule) {
-    const terms = ruleTerms(rule);
-    return runRules([rule], {
-      confirmTitle: `Run "${rule.name}"?`,
-      confirmMessage: terms.length > 1
-        ? `This will look for every e-mail received from any of these ${terms.length} senders — ${formatTerms(rule)} — and move them to the trash.`
-        : `This will look for every e-mail received from "${terms[0] || rule.query}" and move them to the trash.`,
-      panelTitle: rule.name,
-    });
+  // ---------------- Search ----------------
+
+  // The e-mail search goes to the server; the other tabs filter what they
+  // already hold in memory.
+  let searchTimer = null;
+  function applySearch(value) {
+    if (folder === 'domains') return domainsView.setQuery(value);
+    if (folder === 'automator') return automator.setQuery(value);
+    if (value === query) return undefined;
+    query = value;
+    return restartListing();
   }
 
-  function runAllRules() {
-    const rules = enabledRules();
-    if (rules.length === 0) return;
-    const plural = rules.length === 1 ? '' : 's';
-    return runRules(rules, {
-      confirmTitle: `Run ${rules.length} active automation${plural}?`,
-      confirmMessage: 'Disabled automations are left out. Every e-mail received from the registered senders will be moved to the trash.',
-      panelTitle: `${rules.length} active automation${plural}`,
-    });
-  }
-
-  // --- Bar events ---
-
-  folderNavItems.forEach((item) => {
-    item.addEventListener('click', () => switchFolder(item.dataset.folder));
+  searchInput.addEventListener('input', () => {
+    const value = searchInput.value.trim();
+    searchClear.hidden = searchInput.value.length === 0;
+    clearTimeout(searchTimer);
+    if (!isEmailFolder(folder)) {
+      applySearch(value);
+      return;
+    }
+    searchTimer = setTimeout(() => applySearch(value), 400);
   });
 
-  // The e-mail search goes to the server (Gmail/Graph); the domain one is local
-  // (the scanned domains all stay in memory, the filter is instant).
-  let searchTimer = null;
-  searchInput.addEventListener('input', () => {
-    if (folder === 'domains') {
-      domainsQuery = searchInput.value.trim();
-      searchClear.hidden = domainsQuery.length === 0;
-      renderDomainsList();
-      return;
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      clearTimeout(searchTimer);
+      applySearch(searchInput.value.trim());
+    } else if (e.key === 'Escape') {
+      searchInput.blur();
     }
-    if (folder === 'automator') {
-      automationQuery = searchInput.value.trim();
-      searchClear.hidden = automationQuery.length === 0;
-      renderAutomatorList();
-      return;
-    }
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      const newQuery = searchInput.value.trim();
-      if (newQuery === query) return;
-      query = newQuery;
-      searchClear.hidden = query.length === 0;
-      restartListing();
-    }, 400);
   });
 
   searchClear.addEventListener('click', () => {
-    if (folder === 'domains') {
-      if (!domainsQuery) return;
-      searchInput.value = '';
-      domainsQuery = '';
-      searchClear.hidden = true;
-      renderDomainsList();
-      searchInput.focus();
-      return;
-    }
-    if (folder === 'automator') {
-      if (!automationQuery) return;
-      searchInput.value = '';
-      automationQuery = '';
-      searchClear.hidden = true;
-      renderAutomatorList();
-      searchInput.focus();
-      return;
-    }
-    if (!query) return;
+    clearTimeout(searchTimer);
     searchInput.value = '';
-    query = '';
     searchClear.hidden = true;
-    restartListing();
+    applySearch('');
     searchInput.focus();
   });
 
-  // --- Period filter (calendar with range selection) and display order ---
+  // ---------------- Filters: period, unread, account, order ----------------
 
-  const MONTH_LABELS = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December',
-  ];
+  let filterOpen = false;
+  let calendarView = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  let rangeStart = null; // a range in progress on the calendar
+  let rangeEnd = null;
+  let hoverDate = null;
 
-  function formatDateInput(date) {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  function parseDateInput(str) {
-    const [y, m, d] = str.split('-').map(Number);
+  const formatDay = (date) =>
+    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  const parseDay = (text) => {
+    const [y, m, d] = text.split('-').map(Number);
     return new Date(y, m - 1, d);
-  }
+  };
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 
-  function isSameDay(a, b) {
-    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-  }
-
-  function updateFilterBadge() {
-    filterBadge.hidden = !dateFrom && !dateTo;
-  }
-
-  function updateSortToggleUI() {
+  function updateFilterUi() {
+    filterBadge.hidden = !dateFrom && !dateTo && !unreadOnly && !accountFilter;
     sortToggleBtn.title = sortOrder === 'asc' ? 'Oldest first' : 'Newest first';
     sortToggleBtn.classList.toggle('flipped', sortOrder === 'asc');
+    filterUnreadEl.checked = unreadOnly;
+    filterAccountEl.value = accountFilter;
   }
 
   function renderCalendar() {
-    calendarMonthLabel.textContent = `${MONTH_LABELS[calendarViewDate.getMonth()]} ${calendarViewDate.getFullYear()}`;
-
-    const year = calendarViewDate.getFullYear();
-    const month = calendarViewDate.getMonth();
-    const startWeekday = new Date(year, month, 1).getDay();
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    calendarMonthLabel.textContent = `${MONTH_LABELS[calendarView.getMonth()]} ${calendarView.getFullYear()}`;
+    const year = calendarView.getFullYear();
+    const month = calendarView.getMonth();
+    const firstWeekday = new Date(year, month, 1).getDay();
+    const days = new Date(year, month + 1, 0).getDate();
     const today = new Date();
 
     const cells = [];
-    for (let i = 0; i < startWeekday; i++) cells.push('<span class="calendar-day empty"></span>');
-    for (let day = 1; day <= daysInMonth; day++) {
+    for (let i = 0; i < firstWeekday; i++) cells.push('<span class="calendar-day empty"></span>');
+    for (let day = 1; day <= days; day++) {
       const date = new Date(year, month, day);
       const classes = ['calendar-day'];
-      if (isSameDay(date, today)) classes.push('today');
-      if (rangeStart && isSameDay(date, rangeStart)) classes.push('range-start');
-      if (rangeEnd && isSameDay(date, rangeEnd)) classes.push('range-end');
+      if (sameDay(date, today)) classes.push('today');
+      if (rangeStart && sameDay(date, rangeStart)) classes.push('range-start');
+      if (rangeEnd && sameDay(date, rangeEnd)) classes.push('range-end');
       if (rangeStart && rangeEnd && date > rangeStart && date < rangeEnd) classes.push('in-range');
       if (rangeStart && !rangeEnd && hoverDate && date > rangeStart && date <= hoverDate) classes.push('in-range-preview');
-      cells.push(`<button type="button" class="${classes.join(' ')}" data-date="${formatDateInput(date)}">${day}</button>`);
+      cells.push(`<button type="button" class="${classes.join(' ')}" data-date="${formatDay(date)}">${day}</button>`);
     }
-
     calendarGrid.innerHTML = cells.join('');
   }
 
-  function applyDateRange() {
-    dateFrom = formatDateInput(rangeStart);
-    dateTo = formatDateInput(rangeEnd);
-    updateFilterBadge();
-    closeFilterPopover();
-    restartListing();
-  }
-
   function openFilterPopover() {
-    filterPopoverOpen = true;
+    filterOpen = true;
     filterPopover.hidden = false;
-    // Restarts the calendar selection from the filter already applied (if any).
-    rangeStart = dateFrom ? parseDateInput(dateFrom) : null;
-    rangeEnd = dateTo ? parseDateInput(dateTo) : null;
+    // The calendar starts from the period already applied, if any.
+    rangeStart = dateFrom ? parseDay(dateFrom) : null;
+    rangeEnd = dateTo ? parseDay(dateTo) : null;
     hoverDate = null;
     const anchor = rangeStart || new Date();
-    calendarViewDate = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+    calendarView = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
     renderCalendar();
   }
 
   function closeFilterPopover() {
-    filterPopoverOpen = false;
+    filterOpen = false;
     filterPopover.hidden = true;
   }
 
-  filterToggleBtn.addEventListener('click', (e) => {
+  $('#filter-toggle-btn').addEventListener('click', (e) => {
     e.stopPropagation();
-    if (filterPopoverOpen) closeFilterPopover();
+    if (filterOpen) closeFilterPopover();
     else openFilterPopover();
   });
 
-  // Closes on a click outside the popover (but not on a click inside it).
   document.addEventListener('click', (e) => {
-    if (!filterPopoverOpen || filterWrapEl.contains(e.target)) return;
-    closeFilterPopover();
-  }, { signal: keyboardController.signal });
+    if (filterOpen && !filterWrapEl.contains(e.target)) closeFilterPopover();
+  }, { signal: teardown.signal });
 
-  calPrevBtn.addEventListener('click', () => {
-    calendarViewDate = new Date(calendarViewDate.getFullYear(), calendarViewDate.getMonth() - 1, 1);
+  $('#cal-prev-btn').addEventListener('click', () => {
+    calendarView = new Date(calendarView.getFullYear(), calendarView.getMonth() - 1, 1);
     renderCalendar();
   });
-
-  calNextBtn.addEventListener('click', () => {
-    calendarViewDate = new Date(calendarViewDate.getFullYear(), calendarViewDate.getMonth() + 1, 1);
+  $('#cal-next-btn').addEventListener('click', () => {
+    calendarView = new Date(calendarView.getFullYear(), calendarView.getMonth() + 1, 1);
     renderCalendar();
   });
 
   calendarGrid.addEventListener('click', (e) => {
     const btn = e.target.closest('.calendar-day:not(.empty)');
     if (!btn) return;
-    const date = parseDateInput(btn.dataset.date);
-
+    const date = parseDay(btn.dataset.date);
     if (!rangeStart || rangeEnd || date < rangeStart) {
+      // First click (or starting over): the range is still open.
       rangeStart = date;
       rangeEnd = null;
       hoverDate = null;
       renderCalendar();
-    } else {
-      rangeEnd = date;
-      renderCalendar();
-      applyDateRange();
+      return;
     }
+    rangeEnd = date;
+    dateFrom = formatDay(rangeStart);
+    dateTo = formatDay(rangeEnd);
+    updateFilterUi();
+    closeFilterPopover();
+    restartListing();
   });
 
   calendarGrid.addEventListener('mouseover', (e) => {
     if (!rangeStart || rangeEnd) return;
     const btn = e.target.closest('.calendar-day:not(.empty)');
     if (!btn) return;
-    hoverDate = parseDateInput(btn.dataset.date);
+    hoverDate = parseDay(btn.dataset.date);
     renderCalendar();
   });
 
-  filterClearRangeBtn.addEventListener('click', () => {
-    const hadFilter = dateFrom || dateTo;
+  filterUnreadEl.addEventListener('change', () => {
+    unreadOnly = filterUnreadEl.checked;
+    updateFilterUi();
+    restartListing();
+  });
+
+  filterAccountEl.addEventListener('change', () => {
+    accountFilter = filterAccountEl.value;
+    updateFilterUi();
+    restartListing();
+  });
+
+  $('#filter-clear').addEventListener('click', () => {
+    const had = dateFrom || dateTo || unreadOnly || accountFilter;
     rangeStart = null;
     rangeEnd = null;
     hoverDate = null;
     dateFrom = '';
     dateTo = '';
+    unreadOnly = false;
+    accountFilter = '';
     renderCalendar();
-    updateFilterBadge();
-    if (hadFilter) restartListing();
+    updateFilterUi();
+    if (had) restartListing();
   });
 
   sortToggleBtn.addEventListener('click', () => {
     sortOrder = sortOrder === 'asc' ? 'desc' : 'asc';
-    updateSortToggleUI();
+    updateFilterUi();
     restartListing();
   });
 
+  // ---------------- Toolbar and header ----------------
+
+  folderNavItems.forEach((item) => {
+    item.addEventListener('click', () => switchFolder(item.dataset.folder));
+  });
+  $('#compose-btn').addEventListener('click', () => compose());
+
   selectAllEl.addEventListener('change', () => {
-    const filtered = filteredEmails();
-    if (selectAllEl.checked) {
-      filtered.forEach((e) => selectedIds.add(e.id));
-    } else {
-      filtered.forEach((e) => selectedIds.delete(e.id));
-    }
-    renderList();
+    if (selectAllEl.checked) emails.forEach((e) => selectedIds.add(e.id));
+    else selectedIds.clear();
+    syncRowStates();
   });
 
-  deleteSelectedBtn.addEventListener('click', () => {
-    if (selectedIds.size === 0) return;
-    removeEmails([...selectedIds], { permanent: folder === 'trash' });
-  });
+  const selection = () => [...selectedIds];
+  readSelectedBtn.addEventListener('click', () => runAction(selection(), readSelectedBtn.dataset.action));
+  archiveSelectedBtn.addEventListener('click', () => runAction(selection(), movesFor(folder).unarchive ? 'unarchive' : 'archive'));
+  restoreSelectedBtn.addEventListener('click', () => runAction(selection(), 'restore'));
+  deleteSelectedBtn.addEventListener('click', () => runAction(selection(), movesFor(folder).permanent ? 'delete' : 'trash'));
 
-  restoreSelectedBtn.addEventListener('click', () => {
-    if (selectedIds.size === 0) return;
-    restoreEmails([...selectedIds]);
-  });
-
-  emptyTrashBtn.addEventListener('click', async () => {
-    if (emails.length === 0 || mutatingInFlight) return;
+  emptyFolderBtn.addEventListener('click', async () => {
+    if (emails.length === 0 || mutating) return;
+    const target = folder;
+    const name = target === 'spam' ? 'spam' : 'trash';
     const confirmed = await confirmDialog({
-      title: 'Empty the trash?',
-      message: 'Every e-mail in the trash will be permanently deleted. This cannot be undone.',
+      title: `Empty the ${name}?`,
+      message: `Every e-mail in the ${name} of every account will be permanently deleted. This cannot be undone.`,
       confirmLabel: 'Empty',
       danger: true,
     });
     if (!confirmed) return;
 
-    mutatingInFlight = true;
-    emptyTrashBtn.disabled = true;
-    emptyTrashBtn.textContent = 'Emptying...';
+    mutating = true;
+    emptyFolderBtn.disabled = true;
+    emptyFolderBtn.textContent = 'Emptying…';
     try {
-      await emptyTrash();
-      emails = [];
-      total = 0;
-      hasMore = false;
-      selectedIds.clear();
-      clearReadingPane();
-      renderList();
+      await emptyFolder(target);
+      if (folder === target) {
+        emails = [];
+        total = 0;
+        hasMore = false;
+        selectedIds.clear();
+        clearReadingPane();
+        renderList();
+      }
     } catch (err) {
-      showSyncErrors([err.message || 'Error emptying the trash']);
+      showErrors([err.message || `Error emptying the ${name}`]);
+      if (folder === target) sync({ refresh: true });
     } finally {
-      mutatingInFlight = false;
-      emptyTrashBtn.disabled = false;
-      emptyTrashBtn.textContent = 'Empty trash';
+      mutating = false;
+      emptyFolderBtn.disabled = false;
+      updateToolbar();
+      refreshUnreadCounts();
     }
   });
 
-  newAutomationBtn.addEventListener('click', () => {
-    if (folder === 'automator') showRuleForm();
+  function syncNow() {
+    if (folder === 'domains') domainsView.refresh();
+    else if (folder === 'automator') {
+      if (!automator.isRunning()) automator.start();
+    } else sync({ refresh: true });
+  }
+  refreshBtn.addEventListener('click', syncNow);
+  $('#accounts-btn').addEventListener('click', () => navigate('login'));
+
+  $('#preferences-btn').addEventListener('click', async () => {
+    if (isModalOpen()) return;
+    try {
+      const appInfo = await getAppInfo();
+      const before = preferences.remoteImages;
+      preferences = await preferencesDialog({
+        preferences,
+        appInfo,
+        onChange: async (patch) => {
+          preferences = await savePreferences(patch);
+          return preferences;
+        },
+      });
+      // The open message reflects the new choice right away.
+      if (before !== preferences.remoteImages && openThread && openId === openThread.id) renderThread(openThread);
+    } catch (err) {
+      showErrors([err.message || 'Could not open the preferences']);
+    }
   });
 
-  runAllAutomationsBtn.addEventListener('click', () => {
-    if (folder === 'automator') runAllRules();
-  });
-
-  refreshBtn.addEventListener('click', () => {
-    if (folder === 'domains') loadDomains({ refresh: true });
-    else if (folder === 'automator') { if (!running) startAutomatorView(); }
-    else sync({ refresh: true });
-  });
-  accountsBtn.addEventListener('click', () => navigate('login'));
-
-  listEl.addEventListener('scroll', () => {
-    const nearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 150;
-    if (!nearBottom) return;
-    if (folder === 'domains') loadMoreDomains();
-    else if (isEmailFolder(folder)) loadMore();
-  });
-
-  // --- E-mail body zoom ---
-
-  zoomOutBtn.addEventListener('click', () => applyBodyZoom(bodyZoom - 0.1));
-  zoomInBtn.addEventListener('click', () => applyBodyZoom(bodyZoom + 0.1));
+  $('#zoom-out-btn').addEventListener('click', () => applyBodyZoom(bodyZoom - 0.1));
+  $('#zoom-in-btn').addEventListener('click', () => applyBodyZoom(bodyZoom + 0.1));
   zoomLabel.addEventListener('click', () => applyBodyZoom(1));
 
-  // Comes from the native menu (View → zoom / Ctrl+=, Ctrl+-, Ctrl+0). If the screen
-  // no longer exists (the user navigated elsewhere), it unsubscribes on its own.
-  const unsubscribeZoom = onZoomChange((action) => {
-    if (!container.contains(zoomLabel)) {
-      unsubscribeZoom();
-      return;
-    }
+  // From the native menu (View → zoom, Ctrl+= / Ctrl+- / Ctrl+0).
+  disposers.push(onZoomChange((action) => {
     if (action === 'reset') applyBodyZoom(1);
     else applyBodyZoom(bodyZoom + action);
-  });
+  }));
+  disposers.push(onMenuCommand((command) => {
+    if (command === 'compose') compose();
+    else if (command === 'sync') syncNow();
+  }));
 
-  // --- Draggable divider between the list and the reading pane (35%–65%) ---
-
+  // The divider between the list and the reading pane, draggable (35%–65%).
   let draggingDivider = false;
   splitDivider.addEventListener('mousedown', (e) => {
     draggingDivider = true;
@@ -1849,37 +1469,215 @@ export async function renderListScreen(container) {
   });
   window.addEventListener('mousemove', (e) => {
     if (!draggingDivider) return;
-    if (!container.contains(splitDivider)) {
-      draggingDivider = false;
-      return;
-    }
     const rect = splitViewEl.getBoundingClientRect();
     const pct = Math.min(65, Math.max(35, ((e.clientX - rect.left) / rect.width) * 100));
     listPaneEl.style.flexBasis = `${pct}%`;
-  });
+  }, { signal: teardown.signal });
   window.addEventListener('mouseup', () => {
     if (!draggingDivider) return;
     draggingDivider = false;
     splitDivider.classList.remove('dragging');
-  });
+  }, { signal: teardown.signal });
 
-  // --- Keyboard shortcuts ---
-  document.addEventListener('keydown', (e) => {
-    if (!container.querySelector('#email-list')) {
-      keyboardController.abort();
+  // ---------------- Keyboard ----------------
+
+  // Applies a Shift+arrow selection window. Rows inside the window (between
+  // the anchor and the focus) get checked; rows this session reached before
+  // but that fell outside it get unchecked. Rows the session never touched
+  // keep whatever selection they had.
+  function applyRangeSelection(focusIndex) {
+    const anchorIndex = emails.findIndex((e) => e.id === selectionAnchorId);
+    if (anchorIndex === -1) return;
+    const start = Math.min(anchorIndex, focusIndex);
+    const end = Math.max(anchorIndex, focusIndex);
+    for (let i = selectionLow; i <= selectionHigh; i++) {
+      const id = emails[i]?.id;
+      if (!id) continue;
+      if (i >= start && i <= end) selectedIds.add(id);
+      else selectedIds.delete(id);
+    }
+  }
+
+  function moveFocus(delta, extendSelection) {
+    if (emails.length === 0) return;
+    const currentId = focusId ?? openId;
+    let index = emails.findIndex((e) => e.id === currentId);
+
+    if (extendSelection) {
+      if (index === -1) {
+        index = delta > 0 ? 0 : emails.length - 1;
+        selectionAnchorId = emails[index].id;
+        selectionLow = index;
+        selectionHigh = index;
+      } else {
+        if (!selectionAnchorId) {
+          selectionAnchorId = emails[index].id;
+          selectionLow = index;
+          selectionHigh = index;
+        }
+        index = Math.min(Math.max(index + delta, 0), emails.length - 1);
+      }
+      selectionLow = Math.min(selectionLow, index);
+      selectionHigh = Math.max(selectionHigh, index);
+      applyRangeSelection(index);
+      // It opens in the reading pane too, without ending the range.
+      scheduleOpen(emails[index].id, { resetSelection: false });
+      scrollRowIntoView(emails[index].id);
       return;
     }
-    handleKeyboardShortcuts(e);
-  }, { signal: keyboardController.signal });
 
-  // --- Initial load ---
+    const next = index === -1
+      ? (delta > 0 ? 0 : emails.length - 1)
+      : Math.min(Math.max(index + delta, 0), emails.length - 1);
+    if (next !== index || !openId) {
+      scheduleOpen(emails[next].id);
+      scrollRowIntoView(emails[next].id);
+    }
+  }
 
-  bodyZoom = await getBodyZoom();
+  // The selection when there is one, else the open conversation — with the row
+  // to open afterwards when acting on the open one.
+  function keyboardTarget() {
+    if (selectedIds.size > 0) return { ids: selection(), openNext: null };
+    if (!openId) return { ids: [], openNext: null };
+    const index = emails.findIndex((e) => e.id === openId);
+    const neighbor = emails[index + 1] || emails[index - 1] || null;
+    return { ids: [openId], openNext: neighbor?.id || null };
+  }
+
+  function handleKeys(e) {
+    if (disposed || isModalOpen()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+
+    if (key === '/') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+    if (key === 'c') {
+      e.preventDefault();
+      compose();
+      return;
+    }
+    if (!isEmailFolder(folder)) return; // the rest only makes sense over e-mails
+
+    const moves = movesFor(folder);
+    const act = (action) => {
+      const { ids, openNext } = keyboardTarget();
+      if (ids.length === 0) return;
+      e.preventDefault();
+      runAction(ids, action, { openNext });
+    };
+
+    switch (key) {
+      case 'ArrowDown':
+      case 'j':
+        e.preventDefault();
+        moveFocus(1, e.shiftKey && key === 'ArrowDown');
+        break;
+      case 'ArrowUp':
+      case 'k':
+        e.preventDefault();
+        moveFocus(-1, e.shiftKey && key === 'ArrowUp');
+        break;
+      case 'Delete':
+      case '#':
+        act(moves.permanent ? 'delete' : 'trash');
+        break;
+      case 'e':
+        if (moves.archive) act('archive');
+        break;
+      case '!':
+        if (moves.spam) act('spam');
+        break;
+      case 's': {
+        if (!moves.star) break;
+        const { ids } = keyboardTarget();
+        if (ids.length === 0) break;
+        e.preventDefault();
+        runAction(ids, ids.every((id) => rowOf(id)?.isStarred) ? 'unstar' : 'star');
+        break;
+      }
+      case 'u': {
+        if (!moves.readState) break;
+        const { ids } = keyboardTarget();
+        if (ids.length === 0) break;
+        e.preventDefault();
+        runAction(ids, ids.some((id) => !rowOf(id)?.isRead) ? 'read' : 'unread');
+        break;
+      }
+      case 'z':
+        if (lastUndo) {
+          e.preventDefault();
+          undoLast();
+        }
+        break;
+      case 'r':
+        if (openThread) {
+          e.preventDefault();
+          compose({ mode: 'reply' });
+        }
+        break;
+      case 'a':
+        if (openThread) {
+          e.preventDefault();
+          compose({ mode: 'replyAll' });
+        }
+        break;
+      case 'f':
+        if (openThread) {
+          e.preventDefault();
+          compose({ mode: 'forward' });
+        }
+        break;
+      case 'Escape':
+        if (selectedIds.size > 0) {
+          selectedIds.clear();
+          resetSelectionSession();
+          syncRowStates();
+        }
+        break;
+      default:
+    }
+  }
+  document.addEventListener('keydown', handleKeys, { signal: teardown.signal });
+
+  // ---------------- Leaving the screen ----------------
+
+  onScreenDispose(() => {
+    disposed = true;
+    teardown.abort();
+    clearTimeout(openDebounce);
+    clearTimeout(searchTimer);
+    clearTimeout(countsTimer);
+    domainsView.stop();
+    hideToast();
+    document.title = 'Mail Reader';
+    for (const dispose of disposers) {
+      try {
+        dispose();
+      } catch {}
+    }
+  });
+
+  // ---------------- First load ----------------
+
+  clearReadingPane();
+  updateFilterUi();
+
+  try {
+    [bodyZoom, preferences, accounts] = await Promise.all([getBodyZoom(), getPreferences(), getAccounts()]);
+  } catch (err) {
+    showErrors([err.message || 'Error starting']);
+  }
+  if (disposed) return;
   updateZoomLabel();
-  updateSortToggleUI();
-  updateFilterBadge();
 
-  const accounts = await getAccounts();
   if (accounts.length === 0) {
     listEl.innerHTML = `
       <div class="empty-state">
@@ -1887,112 +1685,14 @@ export async function renderListScreen(container) {
         <button class="btn btn-primary" id="add-account-btn" style="margin-top: 16px;">Add account</button>
       </div>
     `;
-    container.querySelector('#add-account-btn')?.addEventListener('click', () => navigate('login'));
+    listEl.querySelector('#add-account-btn')?.addEventListener('click', () => navigate('login'));
     return;
   }
 
+  // Filtering by account only makes sense with more than one.
+  filterAccountRow.hidden = accounts.length < 2;
+  filterAccountEl.innerHTML = '<option value="">All accounts</option>' +
+    accounts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.email)}</option>`).join('');
+
   await sync({ refresh: false });
-}
-
-// Renders the e-mail HTML in an <iframe sandbox>, isolated from the app document —
-// the same technique Gmail/Outlook use. That guarantees full fidelity (including the
-// e-mail's own <style>, tables and fonts) without that CSS leaking into the app,
-// and the sandbox (no allow-scripts) disables any embedded script/handler.
-function renderHtmlBody(host, html, { onLinkClick, onKeydown, zoom = 1 } = {}) {
-  const iframe = document.createElement('iframe');
-  iframe.className = 'detail-body-frame';
-  iframe.setAttribute('sandbox', 'allow-same-origin');
-  host.replaceWith(iframe);
-
-  // The app is dark, but HTML e-mails are designed for a light background — the
-  // iframe becomes a white "sheet of paper" (the same approach as dark Gmail).
-  const doc = `<!doctype html><html><head><meta charset="utf-8"><style>
-    html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #212121; background: #ffffff; }
-    body { padding: 14px 16px; word-wrap: break-word; }
-    img { max-width: 100%; height: auto; }
-    table { max-width: 100%; }
-    a { color: #1976d2; }
-  </style></head><body>${stripScripts(html)}</body></html>`;
-
-  iframe.addEventListener('load', () => {
-    const idoc = iframe.contentDocument;
-    if (!idoc) return;
-
-    const resize = () => {
-      iframe.style.height = `${idoc.documentElement.scrollHeight}px`;
-    };
-
-    // Exposed so the bar's zoom control can reapply it without reloading the iframe.
-    iframe._applyZoom = (z) => {
-      idoc.documentElement.style.zoom = z;
-      resize();
-    };
-    iframe._applyZoom(zoom);
-
-    idoc.querySelectorAll('img').forEach((img) => img.addEventListener('load', resize));
-
-    idoc.addEventListener('click', (e) => {
-      const link = e.target.closest('a[href]');
-      if (!link) return;
-      e.preventDefault();
-      onLinkClick?.(link.href);
-    });
-
-    // Forwards keyboard shortcuts even with focus inside the e-mail body.
-    if (onKeydown) idoc.addEventListener('keydown', onKeydown);
-  });
-
-  iframe.srcdoc = doc;
-  return iframe;
-}
-
-function stripScripts(html) {
-  return html.replace(/<script[\s\S]*?<\/script>/gi, '');
-}
-
-// Network/DNS errors (getaddrinfo EAI_AGAIN, host not found, connection
-// refused/timed out, etc.) — used to give a clear "no connection" message
-// instead of leaking the raw API error.
-function isNetworkError(err) {
-  const msg = (err && err.message ? err.message : String(err || '')).toLowerCase();
-  return /eai_again|enotfound|econnrefused|econnreset|etimedout|epipe|getaddrinfo|network|failed to fetch|socket hang up|offline/.test(msg);
-}
-
-function fromName(from) {
-  if (!from) return '';
-  const match = from.match(/^\s*"?([^"<]+?)"?\s*</);
-  return match ? match[1].trim() : from.replace(/[<>]/g, '').trim();
-}
-
-function formatDateCompact(isoString) {
-  if (!isoString) return '';
-  const date = new Date(isoString);
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  }
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-  }
-  return date.toLocaleDateString(undefined, { day: '2-digit', month: '2-digit', year: '2-digit' });
-}
-
-function formatDateFull(isoString) {
-  if (!isoString) return '';
-  return new Date(isoString).toLocaleString(undefined, {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function escapeHtml(text) {
-  if (text == null) return '';
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }

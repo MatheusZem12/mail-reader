@@ -1,66 +1,76 @@
-const { app } = require('electron');
-const fs = require('fs');
-const path = require('path');
+// Automation rules ("cleaners"), in automation-rules.json. Each rule holds one
+// or more senders and, when run, moves to the trash every inbox e-mail RECEIVED
+// from them. Only local metadata lives here — running a rule reuses the search
+// and the deletion that already exist.
 
-// Automation rules ("cleaners"): each rule holds one or more senders and,
-// when run, moves to the trash every inbox e-mail RECEIVED from them — the
-// sender's address is split on its special characters and some piece has to
-// equal the term (a mention in the subject/body doesn't count — the renderer
-// filters that out). It is only local metadata — the run itself reuses the
-// search + deletion that already exist.
-const RULES_FILE = 'automation-rules.json';
-
-function getRulesPath() {
-  return path.join(app.getPath('userData'), RULES_FILE);
-}
-
-function getRules() {
-  try {
-    const data = JSON.parse(fs.readFileSync(getRulesPath(), 'utf-8'));
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRules(rules) {
-  fs.writeFileSync(getRulesPath(), JSON.stringify(rules, null, 2));
-  return rules;
-}
+const { readJson, writeJson } = require('./files');
 
 // Equal names make it impossible to tell two rules apart in the list (and in
-// "run all"). Compares ignoring case, accents and surrounding spaces.
+// "run all"). Compared ignoring case, accents and surrounding spaces.
 function normalizeName(name) {
   return String(name || '')
     .trim()
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
+    .replace(/[̀-ͯ]/g, '');
 }
 
-// Creates (no id) or updates (existing id) — returns the full, already persisted list.
-function saveRule(rule) {
-  const rules = getRules();
-  const index = rule.id ? rules.findIndex((r) => r.id === rule.id) : -1;
+const FIELDS = ['id', 'name', 'query', 'enabled', 'createdAt', 'lastRunAt', 'lastRunCount'];
 
-  // Only validates when the name is part of the write — partial updates
-  // (enabled, lastRunAt) don't send `name` and must not run into this.
-  if (rule.name != null) {
-    const target = normalizeName(rule.name);
-    const clash = rules.some((r, i) => i !== index && normalizeName(r.name) === target);
-    if (clash) throw new Error(`An automation named "${String(rule.name).trim()}" already exists.`);
+function pick(rule) {
+  const clean = {};
+  for (const field of FIELDS) {
+    if (rule[field] !== undefined) clean[field] = rule[field];
+  }
+  if (clean.name != null) clean.name = String(clean.name).trim().slice(0, 120);
+  if (clean.query != null) clean.query = String(clean.query).trim().slice(0, 2000);
+  if (clean.enabled != null) clean.enabled = Boolean(clean.enabled);
+  return clean;
+}
+
+function createAutomationStore({ filePath }) {
+  function getRules() {
+    const data = readJson(filePath, []);
+    return Array.isArray(data) ? data : [];
   }
 
-  if (index === -1) {
-    rules.push({ ...rule, createdAt: rule.createdAt || Date.now() });
-  } else {
-    rules[index] = { ...rules[index], ...rule };
+  function saveRules(rules) {
+    writeJson(filePath, rules);
+    return rules;
   }
-  return saveRules(rules);
+
+  return {
+    getRules,
+
+    // Creates (unknown id) or updates (known id); returns the whole list.
+    saveRule(input) {
+      const rule = pick(input || {});
+      if (!rule.id) throw new Error('The automation has no id.');
+      const rules = getRules();
+      const index = rules.findIndex((r) => r.id === rule.id);
+
+      // Only validated when the name is part of the write — partial updates
+      // (enabled, lastRunAt) don't send it.
+      if (rule.name != null) {
+        if (!rule.name) throw new Error('The automation needs a name.');
+        const target = normalizeName(rule.name);
+        const clash = rules.some((r, i) => i !== index && normalizeName(r.name) === target);
+        if (clash) throw new Error(`An automation named "${rule.name}" already exists.`);
+      }
+
+      if (index === -1) {
+        if (!rule.name || !rule.query) throw new Error('Fill in the name and the senders.');
+        rules.push({ ...rule, createdAt: rule.createdAt || Date.now() });
+      } else {
+        rules[index] = { ...rules[index], ...rule };
+      }
+      return saveRules(rules);
+    },
+
+    deleteRule(id) {
+      return saveRules(getRules().filter((r) => r.id !== id));
+    },
+  };
 }
 
-function deleteRule(id) {
-  return saveRules(getRules().filter((r) => r.id !== id));
-}
-
-module.exports = { getRules, saveRule, deleteRule };
+module.exports = { createAutomationStore, normalizeName };
